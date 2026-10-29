@@ -13,9 +13,6 @@ import android.net.Uri;
 import android.os.Build;
 import android.util.Log;
 
-import androidx.security.crypto.EncryptedSharedPreferences;
-import androidx.security.crypto.MasterKeys;
-
 import com.google.firebase.messaging.FirebaseMessagingService;
 import com.google.firebase.messaging.RemoteMessage;
 
@@ -30,7 +27,6 @@ public class PartnerMessagingService extends FirebaseMessagingService {
     private static final String TAG = "PartnerBookingPush";
     private static final int MAX_BANNER_BYTES = 3 * 1024 * 1024;
     private static final int MAX_BANNER_SIDE_PX = 1024;
-    private static final String PREFS = "apna_servo_partner_v3";
     private static final String KEY_FCM_TOKEN = "fcm_token";
     private static final String KEY_LOGGED_IN = "logged_in";
     private static final String KEY_PUSH_ACTION_TYPE = "push_action_type";
@@ -470,18 +466,7 @@ public class PartnerMessagingService extends FirebaseMessagingService {
     }
 
     private SharedPreferences securePrefs() {
-        try {
-            String keyAlias = MasterKeys.getOrCreate(MasterKeys.AES256_GCM_SPEC);
-            return EncryptedSharedPreferences.create(
-                    PREFS,
-                    keyAlias,
-                    this,
-                    EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-                    EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-            );
-        } catch (Exception ignored) {
-            return getSharedPreferences(PREFS, MODE_PRIVATE);
-        }
+        return PartnerSecurePreferences.open(this);
     }
 
     private String value(Map<String, String> data, String key, String fallback) {

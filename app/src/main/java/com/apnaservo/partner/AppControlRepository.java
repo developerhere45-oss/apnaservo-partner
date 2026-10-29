@@ -124,8 +124,40 @@ final class AppControlRepository {
             out.uiHomeTitle = ui == null ? "" : ui.optString("homeTitle", "");
             out.uiHomeSubtitle = ui == null ? "" : ui.optString("homeSubtitle", "");
             if (ui != null) { JSONArray hidden = ui.optJSONArray("hiddenSections"); if (hidden != null) for (int i = 0; i < Math.min(hidden.length(), 32); i++) out.uiHiddenSections.add(limited(hidden.optString(i, ""), 48)); }
+            JSONObject poweredBy = ui == null ? null : ui.optJSONObject("poweredBy");
+            if (poweredBy != null) {
+                out.poweredByEnabled = poweredBy.optBoolean("enabled", true);
+                String pbPrefix = limited(poweredBy.optString("prefix", ""), 40);
+                String pbText = limited(poweredBy.optString("text", ""), 60);
+                if (!pbPrefix.isEmpty()) out.poweredByPrefix = pbPrefix;
+                if (!pbText.isEmpty()) out.poweredByText = pbText;
+            }
             JSONObject theme = config.optJSONObject("theme");
             out.primaryColor = safeColor(theme == null ? "" : theme.optString("primaryColor", ""), "#f32368");
+            JSONObject subscription = config.optJSONObject("subscription");
+            if (subscription != null) {
+                out.subscriptionEnabled = subscription.optBoolean("enabled", true);
+                int days = subscription.optInt("freeTrialDays", out.subscriptionFreeTrialDays);
+                out.subscriptionFreeTrialDays = Math.max(0, Math.min(3650, days));
+                int amount = subscription.optInt("monthlyAmount", out.subscriptionMonthlyAmount);
+                out.subscriptionMonthlyAmount = Math.max(0, Math.min(1000000, amount));
+                String label = limited(subscription.optString("label", ""), 40);
+                if (!label.isEmpty()) out.subscriptionLabel = label;
+                String badge = limited(subscription.optString("badgeEmoji", ""), 8);
+                if (!badge.isEmpty()) out.subscriptionBadgeEmoji = badge;
+                out.subscriptionShowCountdown = subscription.optBoolean("showCountdown", true);
+                out.subscriptionShowPayButton = subscription.optBoolean("showPayButton", true);
+                out.subscriptionOpenPlanOnTap = subscription.optBoolean("openPlanOnTap", true);
+                String trialStatus = limited(subscription.optString("trialStatusText", ""), 60);
+                if (!trialStatus.isEmpty()) out.subscriptionTrialStatusText = trialStatus;
+                String paidStatus = limited(subscription.optString("paidStatusText", ""), 60);
+                if (!paidStatus.isEmpty()) out.subscriptionPaidStatusText = paidStatus;
+                String payBtn = limited(subscription.optString("payButtonText", ""), 40);
+                if (!payBtn.isEmpty()) out.subscriptionPayButtonText = payBtn;
+                out.subscriptionCardBgColor = safeColor(subscription.optString("cardBgColor", ""), out.subscriptionCardBgColor);
+                out.subscriptionCardBorderColor = safeColor(subscription.optString("cardBorderColor", ""), out.subscriptionCardBorderColor);
+                out.subscriptionAccentColor = safeColor(subscription.optString("accentColor", ""), out.subscriptionAccentColor);
+            }
             JSONObject partnerHome = config.optJSONObject("partnerHome");
             out.partnerHomeSections = safeArray(partnerHome == null ? null : partnerHome.optJSONArray("sections"), 40);
             JSONObject laundry = config.optJSONObject("laundry");
@@ -180,9 +212,29 @@ final class AppControlRepository {
         final java.util.Map<String, Boolean> features = new java.util.HashMap<>();
         final List<JSONObject> announcements = new ArrayList<>();
         String primaryColor = "#f32368";
+        // Splash "Powered by ..." branding; defaults keep the MALCHETRA Group credit visible.
+        boolean poweredByEnabled = true;
+        String poweredByPrefix = "Powered by";
+        String poweredByText = "MALCHETRA Group";
         JSONArray partnerHomeSections = new JSONArray(), laundrySections = new JSONArray(), laundryDashboardCards = new JSONArray(), laundryServices = new JSONArray(), laundryItems = new JSONArray(), pickupWorkflow = new JSONArray(), deliveryWorkflow = new JSONArray(), navigation = new JSONArray();
         JSONObject formSchemas = new JSONObject();
         boolean pickupEnabled = true, deliveryEnabled = true, staffEnabled = true;
+        // Remote-controlled partner subscription button. Defaults match the
+        // app's built-in fallback (30-day free trial, ₹299/month).
+        boolean subscriptionEnabled = true;
+        int subscriptionFreeTrialDays = 30;
+        int subscriptionMonthlyAmount = 299;
+        String subscriptionLabel = "Subscription";
+        String subscriptionBadgeEmoji = "\u2B50";
+        boolean subscriptionShowCountdown = true;
+        boolean subscriptionShowPayButton = true;
+        boolean subscriptionOpenPlanOnTap = true;
+        String subscriptionTrialStatusText = "Active \u00B7 Free trial running";
+        String subscriptionPaidStatusText = "Subscribe to keep getting bookings";
+        String subscriptionPayButtonText = "Subscribe now";
+        String subscriptionCardBgColor = "#fff5f8";
+        String subscriptionCardBorderColor = "#f0bec8";
+        String subscriptionAccentColor = "#911243";
         static AppConfig defaults() {
             AppConfig c = new AppConfig();
             c.valid = true;

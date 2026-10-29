@@ -149,10 +149,14 @@ final class BackendClient {
     }
 
     void upsertPartnerProfile(String name, String phone, String email, Set<String> skills, boolean online, int radiusKm, String area, String fcmToken, String photoUrl, JsonCallback callback) {
-        upsertPartnerProfile(name, phone, email, skills, online, radiusKm, area, fcmToken, photoUrl, null, callback);
+        upsertPartnerProfile(name, phone, email, skills, online, radiusKm, area, fcmToken, photoUrl, null, Double.NaN, Double.NaN, callback);
     }
 
     void upsertPartnerProfile(String name, String phone, String email, Set<String> skills, boolean online, int radiusKm, String area, String fcmToken, String photoUrl, JSONObject extraProfile, JsonCallback callback) {
+        upsertPartnerProfile(name, phone, email, skills, online, radiusKm, area, fcmToken, photoUrl, extraProfile, Double.NaN, Double.NaN, callback);
+    }
+
+    void upsertPartnerProfile(String name, String phone, String email, Set<String> skills, boolean online, int radiusKm, String area, String fcmToken, String photoUrl, JSONObject extraProfile, double lat, double lng, JsonCallback callback) {
         JSONObject body = new JSONObject();
         try {
             JSONArray categories = new JSONArray();
@@ -174,8 +178,13 @@ final class BackendClient {
             body.put("serviceRadiusKm", radiusKm);
             body.put("serviceArea", area);
             body.put("city", "Guwahati");
-            body.put("lat", 26.1445);
-            body.put("lng", 91.7362);
+            if (Double.isFinite(lat) && Double.isFinite(lng)
+                    && (lat != 0 || lng != 0)
+                    && lat >= -90 && lat <= 90
+                    && lng >= -180 && lng <= 180) {
+                body.put("lat", lat);
+                body.put("lng", lng);
+            }
             body.put("fcmToken", fcmToken == null ? "" : fcmToken);
             body.put("photoUrl", photoUrl == null ? "" : photoUrl);
             if (extraProfile != null) {
@@ -425,6 +434,20 @@ final class BackendClient {
         post(online ? "/partners/online" : "/partners/offline", new JSONObject(), silent());
     }
 
+    /**
+     * Submit the partner's availability slots for today and/or tomorrow.
+     * Each day is a JSONObject: { date:"YYYY-MM-DD", morning, afternoon, evening }.
+     * The backend validates the dates (today/tomorrow IST only).
+     */
+    void saveAvailability(org.json.JSONArray slots, JsonCallback callback) {
+        JSONObject body = new JSONObject();
+        try {
+            body.put("slots", slots == null ? new org.json.JSONArray() : slots);
+        } catch (Exception ignored) {
+        }
+        put("/partners/availability", body, callback == null ? silent() : callback);
+    }
+
     void updateLocation(double lat, double lng) {
         updateLocation(lat, lng, 9999, "unknown", false, "", silent());
     }
@@ -456,6 +479,19 @@ final class BackendClient {
         get("/partners/billing/status", callback);
     }
 
+    void fetchReferrals(JsonCallback callback) {
+        get("/partners/referrals", callback);
+    }
+
+    void applyReferralCode(String code, JsonCallback callback) {
+        JSONObject body = new JSONObject();
+        try {
+            body.put("referralCode", code == null ? "" : code.trim().toUpperCase());
+        } catch (Exception ignored) {
+        }
+        post("/partners/referrals/apply", body, callback == null ? silent() : callback);
+    }
+
     void createBillingOrder(JsonCallback callback) {
         post("/partners/billing/razorpay/order", new JSONObject(), callback);
     }
@@ -469,6 +505,21 @@ final class BackendClient {
         } catch (Exception ignored) {
         }
         post("/partners/billing/razorpay/verify", body, callback);
+    }
+
+    // ── NEW: Cashfree subscription flow (separate from the Razorpay methods
+    //        above, which are left untouched). ─────────────────────────────
+    void createCashfreeSubscriptionOrder(JsonCallback callback) {
+        post("/partners/billing/cashfree/order", new JSONObject(), callback);
+    }
+
+    void verifyCashfreeSubscription(String orderId, JsonCallback callback) {
+        JSONObject body = new JSONObject();
+        try {
+            body.put("orderId", orderId == null ? "" : orderId);
+        } catch (Exception ignored) {
+        }
+        post("/partners/billing/cashfree/verify", body, callback);
     }
 
     void getBooking(String bookingId, JsonCallback callback) {
@@ -844,6 +895,10 @@ final class BackendClient {
         requestWithBody("PATCH", path, body, callback);
     }
 
+    private void put(String path, JSONObject body, JsonCallback callback) {
+        requestWithBody("PUT", path, body, callback);
+    }
+
     private void delete(String path, JSONObject body, JsonCallback callback) {
         requestWithBody("DELETE", path, body, callback);
     }
@@ -932,6 +987,8 @@ final class BackendClient {
             RequestBody requestBody = RequestBody.create((body == null ? new JSONObject() : body).toString(), JSON);
             if ("PATCH".equals(method)) {
                 builder.patch(requestBody);
+            } else if ("PUT".equals(method)) {
+                builder.put(requestBody);
             } else if ("DELETE".equals(method)) {
                 builder.delete(requestBody);
             } else {

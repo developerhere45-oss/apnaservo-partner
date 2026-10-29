@@ -31,8 +31,8 @@ android {
         // Google Play Automatic Protection requires API level 24 or newer.
         minSdk = 24
         targetSdk = 36
-        versionCode = (project.findProperty("VERSION_CODE") ?: "20").toString().toInteger()
-        versionName = (project.findProperty("VERSION_NAME") ?: "1.0.20").toString()
+        versionCode = (project.findProperty("VERSION_CODE") ?: "24").toString().toInteger()
+        versionName = (project.findProperty("VERSION_NAME") ?: "1.0.24").toString()
         buildConfigField "String", "APNA_SERVO_API_BASE_URL", "\"${configuredApiBaseUrl}\""
         buildConfigField "String", "APNA_SERVO_SOCKET_URL", "\"${configuredSocketUrl}\""
         buildConfigField "String", "APNA_SERVO_API_BACKUP_URL", "\"${configuredApiBackupUrl}\""
@@ -70,6 +70,18 @@ android {
                 signingConfig signingConfigs.release
             }
         }
+        // TEMPORARY diagnostic build: release-signed but with R8/minification OFF.
+        // Used to isolate whether a startup failure is caused by resource/code
+        // shrinking. Remove once the root cause is confirmed.
+        reltest {
+            initWith release
+            minifyEnabled = false
+            shrinkResources = false
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
+            matchingFallbacks = ["release"]
+        }
     }
 }
 
@@ -82,8 +94,12 @@ dependencies {
     implementation "com.google.firebase:firebase-database"
     implementation "com.google.firebase:firebase-messaging"
     implementation "com.google.firebase:firebase-storage"
+    implementation "androidx.credentials:credentials:1.5.0"
+    implementation "androidx.credentials:credentials-play-services-auth:1.5.0"
+    implementation "com.google.android.libraries.identity.googleid:googleid:1.1.1"
     implementation "com.google.android.gms:play-services-auth:21.6.0"
     implementation "com.google.android.gms:play-services-auth-api-phone:18.1.0"
+    implementation "com.google.android.gms:play-services-location:21.3.0"
     implementation "androidx.core:core:1.17.0"
     implementation "androidx.security:security-crypto:1.1.0"
     implementation "com.squareup.okhttp3:okhttp:4.12.0"

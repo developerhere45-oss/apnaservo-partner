@@ -32,6 +32,12 @@ import android.graphics.drawable.GradientDrawable;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
+import com.google.android.gms.location.FusedLocationProviderClient;
+import com.google.android.gms.location.LocationCallback;
+import com.google.android.gms.location.LocationRequest;
+import com.google.android.gms.location.LocationResult;
+import com.google.android.gms.location.LocationServices;
+import com.google.android.gms.location.Priority;
 import android.media.AudioManager;
 import android.media.MediaPlayer;
 import android.media.ToneGenerator;
@@ -82,25 +88,33 @@ import androidx.core.content.FileProvider;
 import androidx.core.content.ContextCompat;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
+import androidx.core.widget.TextViewCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
-import androidx.security.crypto.EncryptedSharedPreferences;
-import androidx.security.crypto.MasterKeys;
+import androidx.credentials.Credential;
+import androidx.credentials.CredentialManager;
+import androidx.credentials.CredentialManagerCallback;
+import androidx.credentials.CustomCredential;
+import androidx.credentials.ClearCredentialStateRequest;
+import androidx.credentials.GetCredentialRequest;
+import androidx.credentials.GetCredentialResponse;
+import androidx.credentials.exceptions.ClearCredentialException;
+import androidx.credentials.exceptions.GetCredentialException;
+import androidx.credentials.exceptions.GetCredentialCancellationException;
+import androidx.credentials.exceptions.NoCredentialException;
+import com.google.android.libraries.identity.googleid.GetGoogleIdOption;
+import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential;
 
 import com.bumptech.glide.Glide;
 
-import com.google.android.gms.auth.api.signin.GoogleSignIn;
 import com.google.android.gms.auth.api.phone.SmsRetriever;
 import com.google.android.gms.common.api.CommonStatusCodes;
 import com.google.android.gms.common.api.Status;
-import com.google.android.gms.auth.api.signin.GoogleSignInAccount;
-import com.google.android.gms.auth.api.signin.GoogleSignInClient;
-import com.google.android.gms.auth.api.signin.GoogleSignInOptions;
-import com.google.android.gms.common.api.ApiException;
 import com.google.android.gms.tasks.Task;
 import com.google.firebase.messaging.FirebaseMessaging;
 import com.google.firebase.auth.AuthCredential;
 import com.google.firebase.auth.FirebaseAuth;
+import com.google.firebase.auth.FirebaseUser;
 import com.google.firebase.FirebaseException;
 import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException;
 import com.google.firebase.auth.GoogleAuthProvider;
@@ -166,15 +180,19 @@ import org.json.JSONObject;
 import org.json.JSONArray;
 
 public class MainActivity extends Activity implements PaymentResultWithDataListener {
+    /** Set by {@link PartnerApp} when the app is relaunched after a global crash. */
+    public static final String EXTRA_RECOVERED_FROM_CRASH = "apna_servo_recovered_from_crash";
+    public static final String EXTRA_RECOVERY_DIAGNOSTIC = "apna_servo_recovery_diagnostic";
     private static WeakReference<MainActivity> currentResumedActivity = new WeakReference<>(null);
     private static final int REQ_CAMERA = 3102;
     private static final int REQ_DOC_FILE = 3103;
     private static final int REQ_DOC_CAMERA = 3104;
     private static final int REQ_LAUNDRY_STAFF_PHOTO = 3105;
     private static final int REQ_LAUNDRY_STAFF_ID = 3106;
+    private static final int REQ_CASHFREE_CHECKOUT = 3107;
     private static final int CAMERA_PERMISSION_REQUEST = 8802;
     private static final int DOCUMENT_CAMERA_PERMISSION_REQUEST = 8803;
-    private static final int GOOGLE_SIGN_IN_REQUEST = 8804;
+    private static final String STATE_GOOGLE_REGISTRATION_REQUESTED = "google_registration_requested";
     private static final int SUPPORT_CAMERA_PERMISSION_REQUEST = 8805;
     private static final int LOCATION_PERMISSION_REQUEST = 8806;
     private static final int SUPPORT_CAMERA_REQUEST = 3105;
@@ -188,7 +206,13 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
     private static final int LINE = Color.rgb(241, 226, 224);
     private static final int GREEN = Color.rgb(43, 153, 83);
     private static final String PREFS = "apna_servo_partner_v3";
+    private static final String SPLASH_BRANDING_PREFS = "partner_splash_branding";
+    // Cached in its own plain preferences file so it never mixes with encrypted partner data.
+    private static final String SPLASH_POWERED_BY_ENABLED = "splash_powered_by_enabled";
+    private static final String SPLASH_POWERED_BY_PREFIX = "splash_powered_by_prefix";
+    private static final String SPLASH_POWERED_BY_TEXT = "splash_powered_by_text";
     private static final String KEY_LOGGED_IN = "logged_in";
+    private static final String KEY_GOOGLE_LOGIN_PENDING = "google_login_pending";
     private static final String KEY_NAME = "partner_name";
     private static final String KEY_PHONE = "partner_phone";
     private static final String KEY_EMAIL = "partner_email";
@@ -224,6 +248,12 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
     private static final String KEY_ADD_STAFF_DRAFT_SEQUENCE = "laundry_add_staff_draft_sequence_v1";
     private static final String KEY_LAUNDRY_ASSIGNMENT_PREFIX = "laundry_assignment_";
     private static final String KEY_LAUNDRY_TASK_STATUS_PREFIX = "laundry_task_status_";
+    private static final String KEY_CLEANING_HELPER_CHOICE  = "cleaning_helper_choice_";
+    private static final String KEY_CLEANING_HELPER_NAME    = "cleaning_helper_name_";
+    private static final String KEY_CLEANING_HELPER_PHONE   = "cleaning_helper_phone_";
+    private static final String KEY_CLEANING_HELPER_EMERG   = "cleaning_helper_emerg_";
+    private static final String KEY_CLEANING_HELPER_ADDRESS = "cleaning_helper_address_";
+    private static final String KEY_CLEANING_HELPERS_JSON  = "cleaning_helpers_json_v1";
     private static final String KEY_SESSION_ROLE = "session_role";
     private static final String SESSION_OWNER = "partner_owner";
     private static final String SESSION_STAFF = "service_staff";
@@ -247,6 +277,21 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
             "PAN Card",
             "Selfie Verification"
     };
+    // ── Subscription free-trial (client-side countdown) ──────────────────────
+    // Master switch for the home subscription button. Keep it true to show the
+    // subscription button + 10-day free-trial countdown. Flip to false to remove
+    // the button from the home screen entirely (when the user asks to "hata do").
+    private static final boolean SUBSCRIPTION_ACTIVE = true;
+    // Fallback free-trial length (days), counted from the partner's login date.
+    // This is only used when the remote admin config is unavailable; the live
+    // value comes from the App Control "subscription" settings. Default is one
+    // month. Set to 0 to disable the free trial so partners land straight on
+    // the paid state.
+    private static final int SUBSCRIPTION_FREE_TRIAL_DAYS = 30;
+    // Fallback monthly amount used only when the remote config is unavailable.
+    private static final int SUBSCRIPTION_MONTHLY_AMOUNT_FALLBACK = 299;
+    // Set once at login (the moment the 10-day free period starts counting).
+    private static final String KEY_SUBSCRIPTION_TRIAL_START_AT = "partner_subscription_trial_start_at_v1";
     private static final String KEY_FCM_TOKEN = "fcm_token";
     private static final String KEY_PUSH_ACTION_TYPE = "push_action_type";
     private static final String KEY_PUSH_ACTION_ID = "push_action_id";
@@ -255,6 +300,7 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
     private static final String KEY_APPROVAL_MESSAGE = "partner_approval_message";
     private static final String KEY_APPROVAL_POPUP_SHOWN = "partner_approval_popup_shown";
     private static final String KEY_LOCATION_PERMISSION_REQUESTED = "location_permission_requested";
+    private static final String KEY_LOCATION_LAST_UPDATED_AT = "partner_location_last_updated_at";
     private static final String KEY_ACCEPTED = "accepted_ids";
     private static final String KEY_COMPLETED = "completed_ids";
     private static final String KEY_CANCELLED = "cancelled_ids";
@@ -273,7 +319,7 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
     private static final String DELETE_ACCOUNT_URL = "https://www.apnaservo.com/delete-account";
     private static final String CHANNEL_BOOKING_REQUESTS = PartnerBookingActionReceiver.CHANNEL_BOOKING_REQUESTS;
     private static final String CHANNEL_GENERAL_NOTIFICATIONS = "partner_general_notifications_v1";
-    private static final long SPLASH_DELAY_MS = 900L;
+    private static final long SPLASH_DELAY_MS = 2300L;
     private static final long REFRESH_MS = 3500L;
     private static final long RTDB_REST_POLL_MS = 2200L;
     private static final long JOB_LOCATION_INTERVAL_MS = 10000L;
@@ -310,7 +356,6 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
 
     private SharedPreferences prefs;
     private FirebaseAuth firebaseAuth;
-    private GoogleSignInClient googleSignInClient;
     private FirebaseFirestore firestore;
     private FirebaseDatabase realtimeDatabase;
     private FirebaseStorage firebaseStorage;
@@ -325,6 +370,8 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
     private boolean offlineScreenVisible;
     private boolean offlineRetryInProgress;
     private LocationManager locationManager;
+    private FusedLocationProviderClient fusedLocationClient;
+    private LocationCallback fusedAvailabilityCallback;
     private LocationListener jobLocationListener;
     private LocationListener availabilityLocationListener;
     private DatabaseReference realtimeBookingsRef;
@@ -365,6 +412,8 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
     private int backendActiveJobs;
     private int backendCompletedJobs;
     private int backendResponseRate;
+    private float backendRating;
+    private int backendRatingCount;
     private int backendTodayEarnings;
     private int backendWeekEarnings;
     private int backendMonthEarnings;
@@ -372,6 +421,9 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
     private JSONObject partnerBillingStatus;
     private boolean partnerBillingLoading;
     private String activeBillingOrderId = "";
+    private String pendingCashfreeOrderId = "";
+    private JSONObject referralData;
+    private boolean referralLoading;
     private List<TextView> skillChipViews = new ArrayList<>();
     private final Handler refreshHandler = new Handler(Looper.getMainLooper());
     private Runnable refreshRunnable;
@@ -408,6 +460,7 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
     private String pendingGoogleName = "";
     private String pendingGoogleEmail = "";
     private String pendingGooglePhoto = "";
+    private JSONObject pendingLaundryRegistrationProfile;
     private boolean googleRegistrationRequested;
     private String pendingPhoneNumber = "";
     private String pendingPhoneVerificationId = "";
@@ -451,6 +504,8 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
     private boolean activityDestroyed;
     private boolean activityStarted;
     private boolean activityResumed;
+    private String startupPhase = "Preparing app launch";
+    private String startupDiagnostic = "";
     private final List<WeakReference<Dialog>> activeWindowDialogs = new ArrayList<>();
     private long sessionGeneration = 1L;
     private final List<LaundryStaffForm> laundryStaffForms = new ArrayList<>();
@@ -504,12 +559,133 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
-        Checkout.preload(getApplicationContext());
+        // Razorpay preload is only a warm-up optimisation. In a minified release build a
+        // stripped/obfuscated SDK can throw here on the very first frame and close the app
+        // on the splash screen, so never let it take the whole launch down.
+        try {
+            Checkout.preload(getApplicationContext());
+        } catch (Throwable ignored) {
+        }
         super.onCreate(savedInstanceState);
-        getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
-        polishSystemBars();
-        setContentView(splashScreen());
-        refreshHandler.postDelayed(this::startAfterSplash, SPLASH_DELAY_MS);
+        if (savedInstanceState != null) {
+            googleRegistrationRequested = savedInstanceState.getBoolean(
+                    STATE_GOOGLE_REGISTRATION_REQUESTED,
+                    false
+            );
+        }
+        if (getIntent().getBooleanExtra(EXTRA_RECOVERED_FROM_CRASH, false)) {
+            startupPhase = "Recovering after an app crash";
+            startupDiagnostic = getIntent().getStringExtra(EXTRA_RECOVERY_DIAGNOSTIC);
+            showStartupRecoveryScreen();
+            return;
+        }
+        // The entire launch sequence is wrapped so that a single failure on an
+        // unusual/old device (missing Play Services, OEM window quirks, a view
+        // that throws while inflating) never closes the app on a blank splash.
+        // On any failure we drop to a minimal recovery screen the user can act on.
+        try {
+            startupPhase = "Preparing launch screen";
+            getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+            polishSystemBars();
+            setContentView(splashScreen());
+            refreshHandler.postDelayed(this::startAfterSplash, SPLASH_DELAY_MS);
+        } catch (Throwable error) {
+            android.util.Log.e("MainActivity", "onCreate failed; showing recovery screen", error);
+            startupPhase = "Preparing launch screen";
+            startupDiagnostic = createStartupDiagnostic(error);
+            showStartupRecoveryScreen();
+        }
+    }
+
+    /**
+     * Minimal, dependency-free fallback UI shown when the normal launch flow
+     * throws before the splash/login screen can appear. It avoids every custom
+     * helper (fonts, gradients, insets) so it renders even when those are the
+     * thing that failed, and gives the user a working "Retry" button.
+     */
+    private void showStartupRecoveryScreen() {
+        try {
+            LinearLayout root = new LinearLayout(this);
+            root.setOrientation(LinearLayout.VERTICAL);
+            root.setGravity(Gravity.CENTER);
+            root.setBackgroundColor(Color.WHITE);
+            int pad = Math.round(getResources().getDisplayMetrics().density * 24);
+            root.setPadding(pad, pad, pad, pad);
+
+            TextView title = new TextView(this);
+            title.setText("ApnaServo Partner");
+            title.setTextSize(20);
+            title.setTextColor(Color.rgb(32, 28, 28));
+            title.setGravity(Gravity.CENTER);
+            root.addView(title);
+
+            TextView message = new TextView(this);
+            message.setText("ApnaServo Partner couldn't start correctly. Tap Retry to try again. If this keeps happening, please contact support.");
+            message.setTextSize(14);
+            message.setTextColor(Color.rgb(105, 96, 96));
+            message.setGravity(Gravity.CENTER);
+            message.setLineSpacing(Math.round(pad * 0.15f), 1f);
+            LinearLayout.LayoutParams messageParams = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            messageParams.topMargin = pad;
+            root.addView(message, messageParams);
+
+            TextView diagnostic = new TextView(this);
+            diagnostic.setText(TextUtils.isEmpty(startupDiagnostic)
+                    ? "A startup error was captured. Share its diagnostic details with support."
+                    : "Startup phase: " + startupPhase + "\n\nTap below to share diagnostic details.");
+            diagnostic.setTextSize(12);
+            diagnostic.setTextColor(Color.rgb(105, 96, 96));
+            diagnostic.setGravity(Gravity.CENTER);
+            diagnostic.setLineSpacing(Math.round(pad * 0.12f), 1f);
+            LinearLayout.LayoutParams diagnosticParams = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            diagnosticParams.topMargin = pad / 2;
+            root.addView(diagnostic, diagnosticParams);
+
+            TextView shareDiagnostic = new TextView(this);
+            shareDiagnostic.setText("Share diagnostic");
+            shareDiagnostic.setTextSize(14);
+            shareDiagnostic.setTextColor(Color.rgb(239, 77, 112));
+            shareDiagnostic.setGravity(Gravity.CENTER);
+            shareDiagnostic.setMinHeight(Math.round(48 * getResources().getDisplayMetrics().density));
+            shareDiagnostic.setFocusable(true);
+            shareDiagnostic.setOnClickListener(view -> shareStartupDiagnostic());
+            LinearLayout.LayoutParams shareParams = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            shareParams.topMargin = pad / 3;
+            root.addView(shareDiagnostic, shareParams);
+
+            TextView retry = new TextView(this);
+            retry.setText("Retry");
+            retry.setTextSize(15);
+            retry.setTextColor(Color.WHITE);
+            retry.setGravity(Gravity.CENTER);
+            retry.setPadding(pad, pad / 2, pad, pad / 2);
+            retry.setMinHeight(Math.round(48 * getResources().getDisplayMetrics().density));
+            retry.setFocusable(true);
+            retry.setBackgroundColor(Color.rgb(239, 77, 112));
+            retry.setOnClickListener(view -> {
+                try {
+                    Intent intent = new Intent(MainActivity.this, MainActivity.class);
+                    intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                    finish();
+                    startActivity(intent);
+                } catch (Throwable ignored) {
+                    recreate();
+                }
+            });
+            LinearLayout.LayoutParams retryParams = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            retryParams.topMargin = pad;
+            root.addView(retry, retryParams);
+
+            super.setContentView(root);
+        } catch (Throwable ignored) {
+            // If even the recovery screen cannot be built, there is nothing more
+            // we can safely do on this device; let the activity finish quietly.
+            finish();
+        }
     }
 
     @Override
@@ -543,30 +719,64 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         if (isFinishing()) {
             return;
         }
+        // Build the whole singleton graph inside a guard. On devices with an
+        // outdated/absent Google Play Services (very common on old API 24-27
+        // handsets and non-GMS forks) Firebase and the fused location client can
+        // throw right here. Instead of dying on the splash we fall back to the
+        // recovery screen so the user can retry once connectivity/Play Services
+        // are back, rather than seeing the app disappear.
+        try {
+            startAfterSplashInternal();
+        } catch (Throwable error) {
+            android.util.Log.e("MainActivity", "startAfterSplash failed; showing recovery screen", error);
+            startupDiagnostic = createStartupDiagnostic(error);
+            showStartupRecoveryScreen();
+        }
+    }
+
+    private void startAfterSplashInternal() {
+        startupPhase = "Opening secure app settings";
         prefs = securePartnerPrefs();
         capturePartnerPushIntent(getIntent());
+        startupPhase = "Connecting to Firebase services";
         firebaseAuth = FirebaseAuth.getInstance();
-        googleSignInClient = buildGoogleSignInClient();
         firestore = FirebaseFirestore.getInstance("default");
         realtimeDatabase = FirebaseDatabase.getInstance("https://apna-servo-default-rtdb.firebaseio.com");
         firebaseStorage = FirebaseStorage.getInstance();
+        startupPhase = "Preparing backend connection";
         backendClient = new BackendClient(this);
         appControlRepository = new AppControlRepository(this, backendClient);
         applyPartnerRemoteTheme(appControlRepository.current());
         backendClient.warmUp();
         backendSocketClient = new BackendSocketClient(backendClient);
+        startupPhase = "Preparing device location services";
         locationManager = (LocationManager) getSystemService(LOCATION_SERVICE);
+        try {
+            fusedLocationClient = LocationServices.getFusedLocationProviderClient(this);
+        } catch (RuntimeException error) {
+            android.util.Log.w("MainActivity", "Fused location unavailable; using LocationManager", error);
+            fusedLocationClient = null;
+        }
         appInForeground = true;
+        startupPhase = "Restoring saved partner data";
         selectedSkill = normalizeSkill(prefs.getString(KEY_SKILL, ""));
         selectedSkills = skillsFromPrefs();
         selectedSkill = firstPartnerSkill();
         online = prefs.getBoolean("online", true);
         bookings = new ArrayList<>();
         loadState();
+        startupPhase = "Opening the partner screen";
         if (applyAppControlBlockingGate()) {
             // Cached control state is authoritative even while the device is offline.
         } else if (!hasActiveInternetTransport()) {
             showNoInternetScreen();
+        } else if (prefs.getBoolean(KEY_GOOGLE_LOGIN_PENDING, false)
+                && firebaseAuth.getCurrentUser() != null) {
+            setContentView(loginScreen());
+            resumePendingGoogleLogin();
+        } else if (prefs.getBoolean(KEY_GOOGLE_LOGIN_PENDING, false)) {
+            setContentView(loginScreen());
+            refreshHandler.postDelayed(this::resumePendingGoogleLogin, 300L);
         } else if (prefs.getBoolean(KEY_LOGGED_IN, false)) {
             signInFirebase();
             if (isStaffSession() || isPartnerApproved()) {
@@ -581,46 +791,92 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         } else {
             setContentView(loginScreen());
         }
+        startupPhase = "Registering app connectivity handlers";
         registerBackHandler();
         registerNetworkSync();
         refreshAppControl();
     }
 
-    private SharedPreferences securePartnerPrefs() {
+    private String createStartupDiagnostic(Throwable error) {
+        StringBuilder details = new StringBuilder(512);
+        details.append("ApnaServo Partner startup diagnostic\n")
+                .append("App version: ").append(BuildConfig.VERSION_NAME)
+                .append(" (").append(BuildConfig.VERSION_CODE).append(")\n")
+                .append("Android API: ").append(Build.VERSION.SDK_INT).append('\n')
+                .append("Device: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append('\n')
+                .append("Startup phase: ").append(startupPhase).append('\n');
+        if (error == null) {
+            details.append("Error: details unavailable\n");
+            return details.toString();
+        }
+        details.append("Error type: ").append(error.getClass().getName()).append('\n');
+        Throwable rootCause = error;
+        for (int depth = 0; depth < 8 && rootCause.getCause() != null && rootCause.getCause() != rootCause; depth++) {
+            rootCause = rootCause.getCause();
+        }
+        if (rootCause != error) {
+            details.append("Root cause: ").append(rootCause.getClass().getName()).append('\n');
+        }
+        StackTraceElement[] frames = rootCause.getStackTrace();
+        for (int index = 0; index < Math.min(frames.length, 8); index++) {
+            details.append(" at ").append(frames[index]).append('\n');
+        }
+        return details.toString();
+    }
+
+    private void shareStartupDiagnostic() {
+        String details = startupDiagnostic;
+        if (TextUtils.isEmpty(details)) {
+            details = createStartupDiagnostic(null);
+        }
+        Intent share = new Intent(Intent.ACTION_SEND);
+        share.setType("text/plain");
+        share.putExtra(Intent.EXTRA_TEXT, details);
         try {
-            String keyAlias = MasterKeys.getOrCreate(MasterKeys.AES256_GCM_SPEC);
-            return EncryptedSharedPreferences.create(
-                    PREFS,
-                    keyAlias,
-                    this,
-                    EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-                    EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-            );
-        } catch (Exception ignored) {
-            return getSharedPreferences(PREFS, MODE_PRIVATE);
+            startActivity(Intent.createChooser(share, "Share startup diagnostic"));
+        } catch (android.content.ActivityNotFoundException error) {
+            android.util.Log.e("MainActivity", "No app available to share startup diagnostic", error);
+            Toast.makeText(this, "No sharing app is available on this device.", Toast.LENGTH_LONG).show();
         }
     }
 
+    private SharedPreferences securePartnerPrefs() {
+        return PartnerSecurePreferences.open(this);
+    }
+
     private void startPartnerBackgroundSync() {
-        ensureBookingNotificationChannel();
-        if (isStaffSession()) {
-            requestNotificationPermission();
+        // Background sync touches Play Services (location), Firebase and the
+        // network. A failure in any one of these on a specific device must not
+        // tear down the already-visible UI, so the whole routine is guarded.
+        try {
+            ensureBookingNotificationChannel();
+            if (isStaffSession()) {
+                requestNotificationPermission();
+                refreshFcmToken();
+                startStaffBackgroundSync();
+                return;
+            }
+            boolean locationPromptStarted = requestInitialPartnerLocationPermission();
+            if (!locationPromptStarted) {
+                ensurePartnerLocationReady(false);
+                requestNotificationPermission();
+                syncCurrentPartnerLocation();
+            }
+            signInFirebase();
             refreshFcmToken();
-            startStaffBackgroundSync();
-            return;
-        }
-        boolean locationPromptStarted = requestInitialPartnerLocationPermission();
-        if (!locationPromptStarted) {
-            ensurePartnerLocationReady(false);
-            requestNotificationPermission();
-            syncCurrentPartnerLocation();
-        }
-        signInFirebase();
-        refreshFcmToken();
-        refreshPartnerApprovalStatus();
+            refreshPartnerApprovalStatus();
             syncPartnerAvailabilityFromServerThenStartRealtime();
             flushQueuedPartnerSupportMessages();
             flushQueuedBookingChatMessages();
+        } catch (Throwable error) {
+            android.util.Log.e("MainActivity", "startPartnerBackgroundSync failed", error);
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        outState.putBoolean(STATE_GOOGLE_REGISTRATION_REQUESTED, googleRegistrationRequested);
+        super.onSaveInstanceState(outState);
     }
 
     @Override
@@ -945,6 +1201,25 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
             ROSE_SOFT = Color.rgb(255 - Math.round((255 - Color.red(primary)) * 0.14f), 255 - Math.round((255 - Color.green(primary)) * 0.14f), 255 - Math.round((255 - Color.blue(primary)) * 0.14f));
         } catch (Exception ignored) {
             ROSE = Color.rgb(239, 77, 112); ROSE_DARK = Color.rgb(145, 18, 67); ROSE_SOFT = Color.rgb(255, 233, 237);
+        }
+        persistSplashBranding(config);
+    }
+
+    /**
+     * The splash is drawn in onCreate, before any network config can arrive, so it reads a
+     * tiny cached copy of the "Powered by" branding written here on every config. The admin
+     * toggle therefore takes effect on the next app open; defaults keep the credit visible.
+     */
+    private void persistSplashBranding(AppControlRepository.AppConfig config) {
+        if (config == null) return;
+        try {
+            getSharedPreferences(SPLASH_BRANDING_PREFS, MODE_PRIVATE).edit()
+                    .putBoolean(SPLASH_POWERED_BY_ENABLED, config.poweredByEnabled)
+                    .putString(SPLASH_POWERED_BY_PREFIX, config.poweredByPrefix)
+                    .putString(SPLASH_POWERED_BY_TEXT, config.poweredByText)
+                    .apply();
+        } catch (Exception ignored) {
+            // Branding is cosmetic; never let a prefs write failure affect startup.
         }
     }
 
@@ -1273,19 +1548,42 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
             refreshHandler.postDelayed(this::startPartnerBackgroundSync, 120);
         } else {
             setContentView(loginScreen());
+            if (prefs.getBoolean(KEY_GOOGLE_LOGIN_PENDING, false)) {
+                refreshHandler.postDelayed(this::resumePendingGoogleLogin, 300L);
+            }
         }
+    }
+
+    private void resumePendingGoogleLogin() {
+        if (prefs == null || !prefs.getBoolean(KEY_GOOGLE_LOGIN_PENDING, false)) return;
+        FirebaseUser user = firebaseAuth == null ? null : firebaseAuth.getCurrentUser();
+        if (user == null) {
+            startGoogleSignIn(false);
+            return;
+        }
+        handleGooglePartnerProfile(
+                TextUtils.isEmpty(user.getDisplayName()) ? user.getEmail() : user.getDisplayName(),
+                user.getEmail(),
+                user.getPhotoUrl() == null ? "" : user.getPhotoUrl().toString()
+        );
     }
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == GOOGLE_SIGN_IN_REQUEST) {
-            Task<GoogleSignInAccount> task = GoogleSignIn.getSignedInAccountFromIntent(data);
-            try {
-                firebaseAuthWithGoogle(task.getResult(ApiException.class));
-            } catch (ApiException error) {
-                showGoogleSignInError(error);
+        if (requestCode == REQ_CASHFREE_CHECKOUT) {
+            String orderId = data == null ? pendingCashfreeOrderId
+                    : data.getStringExtra(CashfreeCheckoutActivity.RESULT_ORDER_ID);
+            if (TextUtils.isEmpty(orderId)) orderId = pendingCashfreeOrderId;
+            if (resultCode == RESULT_OK && !TextUtils.isEmpty(orderId)) {
+                verifyCashfreeSubscription(orderId);
+            } else {
+                // Even on a cancelled/unknown result the payment may have gone
+                // through; a silent re-verify confirms the backend truth.
+                if (!TextUtils.isEmpty(orderId)) verifyCashfreeSubscription(orderId);
+                else Toast.makeText(this, "Payment was not completed. You can try again.", Toast.LENGTH_LONG).show();
             }
+            pendingCashfreeOrderId = "";
             return;
         }
         if (resultCode != RESULT_OK) {
@@ -1371,6 +1669,13 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
 
     private void handleBackNavigation() {
         if (appControlBlockingScreen) return;
+        // While the No Internet screen is showing, the normal app shell is not
+        // on screen. Pressing back must not render the home/bookings/profile
+        // tabs underneath the offline page — it should just exit the app.
+        if (offlineScreenVisible) {
+            moveTaskToBack(true);
+            return;
+        }
         if (!prefs.getBoolean(KEY_LOGGED_IN, false)) {
             finish();
             return;
@@ -1535,6 +1840,9 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
             case "settings":
                 showSettingsTool();
                 return;
+            case "referral":
+                showReferralTool();
+                return;
             case "notifications":
                 showNotifications();
                 return;
@@ -1697,6 +2005,9 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         registerButton.setTextSize(15);
         registerButton.setGravity(Gravity.CENTER);
         registerButton.setBackground(gradient(Color.rgb(255, 65, 103), Color.rgb(218, 30, 76), dp(14)));
+        // Register as Partner opens the manual registration form directly so
+        // users without a Google account can still sign up. The "Continue with
+        // Google" button above handles the Google-verified path separately.
         registerButton.setOnClickListener(view -> startPartnerRegistrationFromLogin());
         authCard.addView(registerButton, new LinearLayout.LayoutParams(-1, dp(54)));
 
@@ -1880,9 +2191,13 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
 
     private void startPartnerRegistrationFromLogin() {
         pendingPhoneRegistration = false;
+        googleRegistrationRequested = false;
         selectedSkills = new HashSet<>();
         selectedSkill = "";
-        startGoogleSignIn(true);
+        authMode = "Register";
+        registrationDraftActive = false;
+        onboardingRegistrationOtp = false;
+        showPartnerRegistrationStepOne();
     }
 
     private void beginPhoneAuthentication(EditText phoneInput, boolean registration) {
@@ -1923,23 +2238,28 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
 
         LinearLayout otpTop = horizontal();
         otpTop.setGravity(Gravity.CENTER_VERTICAL);
-        TextView otpBack = text("\u2039", 32, ROSE, true);
-        otpBack.setGravity(Gravity.CENTER);
-        otpBack.setBackground(round(Color.rgb(255, 239, 243), dp(22)));
+        View otpBack = personalInfoHeaderButton(R.drawable.ic_partner_info_back);
+        otpBack.setContentDescription("Back");
         otpBack.setOnClickListener(view -> {
             cancelOtpUiSession();
             if (onboardingRegistrationOtp && registrationDraftActive) {
-                showPartnerRegistrationStepTwo(draftRegName, draftRegPhone, draftRegEmail, draftRegDob, draftRegGender, "", "", draftRegCity, draftRegState, draftRegPin);
+                if (pendingLaundryRegistrationProfile != null) {
+                    showLaundryServiceDetailsRegistration();
+                } else {
+                    showPartnerRegistrationStepTwo(draftRegName, draftRegPhone, draftRegEmail, draftRegDob, draftRegGender, "", "", draftRegCity, draftRegState, draftRegPin);
+                }
             } else {
                 showPartnerPhoneLoginScreen();
             }
         });
-        otpTop.addView(otpBack, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        LinearLayout.LayoutParams otpBackParams = new LinearLayout.LayoutParams(dp(42), dp(42));
+        otpBackParams.setMargins(dp(2), 0, 0, 0);
+        otpTop.addView(otpBack, otpBackParams);
         TextView title = text(onboardingRegistrationOtp ? "Verify Mobile Number" : "Enter OTP", 25, BLACK, true);
         title.setGravity(Gravity.CENTER);
         title.setSingleLine(true);
         otpTop.addView(title, new LinearLayout.LayoutParams(0, dp(48), 1));
-        otpTop.addView(new View(this), new LinearLayout.LayoutParams(dp(48), dp(48)));
+        otpTop.addView(new View(this), new LinearLayout.LayoutParams(dp(44), dp(44)));
         card.addView(otpTop, new LinearLayout.LayoutParams(-1, dp(50)));
 
         TextView subtitle = text("We’ve sent a 6-digit OTP to\n+91 " + maskPartnerPhone(pendingPhoneNumber), 13, MUTED, false);
@@ -2072,7 +2392,10 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         secure.addView(shield, new LinearLayout.LayoutParams(dp(44), dp(44)));
         LinearLayout secureCopy = vertical();
         secureCopy.addView(text("Secure verification", 14, BLACK, true));
-        secureCopy.addView(text("Your account is protected", 11, MUTED, false), margin(-1, -2, 0, 2, 0, 0));
+        TextView secureSubtitle = text("Your account is protected", 11, MUTED, false);
+        secureSubtitle.setSingleLine(true);
+        secureSubtitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        secureCopy.addView(secureSubtitle, margin(-1, -2, 0, 2, 0, 0));
         LinearLayout.LayoutParams secureCopyParams = new LinearLayout.LayoutParams(0, -2, 1);
         secureCopyParams.setMargins(dp(12), 0, 0, 0);
         secure.addView(secureCopy, secureCopyParams);
@@ -2214,7 +2537,12 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
                 otpSendInFlight = false;
                 String requestId = object.optString("requestId", "").trim();
                 if (TextUtils.isEmpty(requestId)) {
-                    Toast.makeText(MainActivity.this, "OTP service did not return a valid request. Please resend.", Toast.LENGTH_LONG).show();
+                    showGoogleDiagnosticDialog(
+                            "Registration OTP Failed",
+                            "OTP request response",
+                            "The backend returned a successful response without an OTP request ID. Response: "
+                                    + object.toString()
+                    );
                     return;
                 }
                 pendingOtpRequestId = requestId;
@@ -2235,7 +2563,7 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
             public void onError(String message) {
                 if (generation != otpRequestGeneration || isFinishing() || isDestroyed()) return;
                 otpSendInFlight = false;
-                Toast.makeText(MainActivity.this, otpUserError(message), Toast.LENGTH_LONG).show();
+                showGoogleDiagnosticDialog("Registration OTP Failed", "OTP request backend", message);
             }
         });
     }
@@ -2299,15 +2627,14 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
                         .addOnSuccessListener(result -> handleVerifiedPhoneSession())
                         .addOnFailureListener(error -> {
                             resetOtpVerifyButton(verifyButton);
-                            showSupportInfoDialog("Verification Failed",
-                                    otpUserError(error == null ? "Firebase login failed" : error.getMessage()));
+                            showGoogleDiagnosticDialog("Verification Failed", "Firebase custom-token exchange", error);
                         });
             }
 
             @Override
             public void onError(String message) {
                 resetOtpVerifyButton(verifyButton);
-                showSupportInfoDialog("Verification Failed", otpUserError(message));
+                showGoogleDiagnosticDialog("Verification Failed", "OTP verification backend", message);
             }
         });
     }
@@ -2335,6 +2662,22 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         if (onboardingRegistrationOtp && registrationDraftActive) {
             onboardingRegistrationOtp = false;
             authMode = "Register";
+            if (pendingLaundryRegistrationProfile != null) {
+                JSONObject profile = pendingLaundryRegistrationProfile;
+                pendingLaundryRegistrationProfile = null;
+                if (selectedSkills == null) selectedSkills = new HashSet<>();
+                selectedSkills.clear();
+                selectedSkills.add("laundry");
+                selectedSkill = "laundry";
+                finishPartnerLogin(
+                        draftRegName,
+                        draftRegPhone,
+                        draftRegEmail,
+                        pendingGooglePhoto,
+                        profile
+                );
+                return;
+            }
             EditText name = hiddenInput(draftRegName, InputType.TYPE_CLASS_TEXT);
             EditText phone = hiddenInput(draftRegPhone, InputType.TYPE_CLASS_PHONE);
             EditText email = hiddenInput(draftRegEmail, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
@@ -2363,9 +2706,14 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
     }
 
     private void startAuthenticatedStaffLookup() {
+        startAuthenticatedStaffLookup(false);
+    }
+
+    private void startAuthenticatedStaffLookup(boolean allowRegistrationFallback) {
         backendClient.startLaundryStaffSession(fcmToken(), true, new BackendClient.JsonCallback() {
             @Override
             public void onSuccess(JSONObject object) {
+                if (allowRegistrationFallback) googleRegistrationRequested = false;
                 persistStaffSession(object);
             }
 
@@ -2376,7 +2724,16 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
                     public void onSuccess(JSONObject object) {
                         JSONObject partner = object == null ? null : object.optJSONObject("partner");
                         if (partner != null && !TextUtils.isEmpty(partner.optString("_id", ""))) {
+                            clearPendingGoogleLogin();
+                            if (allowRegistrationFallback) googleRegistrationRequested = false;
                             persistOwnerSession(partner);
+                            return;
+                        }
+                        clearPendingGoogleLogin();
+                        if (allowRegistrationFallback) {
+                            googleRegistrationRequested = false;
+                            Toast.makeText(MainActivity.this, "Google account verified. Complete your partner registration.", Toast.LENGTH_SHORT).show();
+                            showAuthForm("Register");
                             return;
                         }
                         showSupportInfoDialog(
@@ -2386,8 +2743,25 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
                     }
 
                     @Override
-                    public void onError(String ignored) {
-                        showSupportInfoDialog("Login Failed", safeUserError(staffError));
+                    public void onError(String profileError) {
+                        if (allowRegistrationFallback && profileError != null
+                                && profileError.startsWith("HTTP 404:")) {
+                            clearPendingGoogleLogin();
+                            googleRegistrationRequested = false;
+                            Toast.makeText(MainActivity.this,
+                                    "Google account verified. Complete your partner registration.",
+                                    Toast.LENGTH_SHORT).show();
+                            showAuthForm("Register");
+                            return;
+                        }
+                        clearPendingGoogleLogin();
+                        if (allowRegistrationFallback) googleRegistrationRequested = false;
+                        showGoogleDiagnosticDialog(
+                                "Partner Login Failed",
+                                "Partner backend lookup",
+                                "Partner/staff session error: " + (TextUtils.isEmpty(staffError) ? "No error details returned" : staffError)
+                                        + "\n\nPartner profile error: " + (TextUtils.isEmpty(profileError) ? "No error details returned" : profileError)
+                        );
                     }
                 });
             }
@@ -2397,9 +2771,11 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
     private void persistStaffSession(JSONObject response) {
         JSONObject staff = response == null ? null : response.optJSONObject("staff");
         if (staff == null) {
+            clearPendingGoogleLogin();
             showSupportInfoDialog("Login Failed", "Staff profile was not returned by the server.");
             return;
         }
+        clearPendingGoogleLogin();
         online = staff.optBoolean("isOnline", true);
         Set<String> staffServices = categoriesFromPartnerJson(staff.optJSONArray("serviceCategory"));
         selectedSkills = staffServices;
@@ -2428,6 +2804,7 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
     }
 
     private void persistOwnerSession(JSONObject partner) {
+        clearPendingGoogleLogin();
         Set<String> ownerServices = categoriesFromPartnerJson(partner.optJSONArray("serviceCategory"));
         selectedSkills = ownerServices;
         selectedSkill = ownerServices.isEmpty() ? "" : firstPartnerSkill();
@@ -3250,8 +3627,16 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
                 .apply();
         setLaundryRegistrationSubmitting(true);
         String email = !TextUtils.isEmpty(pendingGoogleEmail) ? pendingGoogleEmail : prefs.getString(KEY_EMAIL, "");
-        String photo = !TextUtils.isEmpty(pendingGooglePhoto) ? pendingGooglePhoto : prefs.getString(KEY_PHOTO, "");
-        finishPartnerLogin(ownerName, ownerPhone, email, photo, profile);
+        draftRegName = ownerName;
+        draftRegPhone = ownerPhone;
+        draftRegEmail = email;
+        draftRegCity = prefs.getString(KEY_CITY, "Guwahati");
+        draftRegState = prefs.getString(KEY_STATE, "Assam");
+        draftRegPin = prefs.getString(KEY_PIN_CODE, "");
+        registrationDraftActive = true;
+        onboardingRegistrationOtp = true;
+        pendingLaundryRegistrationProfile = profile;
+        beginPhoneAuthentication(ownerPhoneView, true);
     }
 
     private void setLaundryRegistrationSubmitting(boolean submitting) {
@@ -4054,6 +4439,11 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         }
         Toast.makeText(this, "Saving partner profile...", Toast.LENGTH_SHORT).show();
         String backendPhoto = networkSafeImageUrl(photoUri) ? photoUri : "";
+        double regLat = Double.NaN, regLng = Double.NaN;
+        if (lastTrustedLocation != null) {
+            regLat = lastTrustedLocation.getLatitude();
+            regLng = lastTrustedLocation.getLongitude();
+        }
         backendClient.upsertPartnerProfile(
                 partnerName,
                 partnerPhone,
@@ -4065,6 +4455,8 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
                 fcmToken(),
                 backendPhoto,
                 profile,
+                regLat,
+                regLng,
                 new BackendClient.JsonCallback() {
                     @Override
                     public void onSuccess(JSONObject object) {
@@ -4090,7 +4482,7 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
                     @Override
                     public void onError(String message) {
                         setLaundryRegistrationSubmitting(false);
-                        Toast.makeText(MainActivity.this, "Partner registration failed: " + safeUserError(message), Toast.LENGTH_LONG).show();
+                        showGoogleDiagnosticDialog("Partner Registration Failed", "Partner profile save backend", message);
                     }
                 }
         );
@@ -4247,6 +4639,7 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
                     .putString(KEY_LANGUAGES, profile.optString("languagesKnown", ""));
         }
         editor.apply();
+        markSubscriptionTrialStart();
         pendingGoogleName = "";
         pendingGoogleEmail = "";
         pendingGooglePhoto = "";
@@ -4352,89 +4745,221 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         return message;
     }
 
-    private GoogleSignInClient buildGoogleSignInClient() {
-        String webClientId = googleWebClientId();
-        GoogleSignInOptions.Builder builder = new GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
-                .requestEmail()
-                .requestProfile();
-        if (!TextUtils.isEmpty(webClientId)) {
-            builder.requestIdToken(webClientId);
-        }
-        return GoogleSignIn.getClient(this, builder.build());
-    }
-
     private String googleWebClientId() {
         // Direct reference keeps the generated Google Services value reachable in
         // minified/resource-shrunk release builds. Dynamic getIdentifier() lookup
         // can be removed by the shrinker and previously showed a false setup error.
-        return getString(R.string.default_web_client_id).trim();
+        try {
+            return getString(R.string.default_web_client_id).trim();
+        } catch (android.content.res.Resources.NotFoundException missingConfiguration) {
+            return "";
+        }
+    }
+
+    private boolean hasUsableGoogleSignInConfiguration() {
+        String webClientId = googleWebClientId();
+        return firebaseAuth != null
+                && !TextUtils.isEmpty(webClientId)
+                && webClientId.endsWith(".apps.googleusercontent.com");
     }
 
     private void startGoogleSignIn(boolean registrationRequested) {
         googleRegistrationRequested = registrationRequested;
-        if (googleSignInClient == null) {
-            googleSignInClient = buildGoogleSignInClient();
-        }
-        if (TextUtils.isEmpty(googleWebClientId())) {
+        android.util.Log.i("PartnerGoogleSignIn", "Launching credential chooser");
+        clearPendingGoogleLogin();
+        String webClientId = googleWebClientId();
+        if (!hasUsableGoogleSignInConfiguration()) {
             googleRegistrationRequested = false;
-            showSupportInfoDialog("Google Sign-In Setup",
-                    "Enable the Google sign-in provider in Firebase, add SHA-1/SHA-256 fingerprints, and replace the partner app google-services.json.");
-            return;
-        }
-        googleSignInClient.signOut().addOnCompleteListener(task ->
-                startActivityForResult(googleSignInClient.getSignInIntent(), GOOGLE_SIGN_IN_REQUEST));
-    }
-
-    private void firebaseAuthWithGoogle(GoogleSignInAccount account) {
-        if (account == null || TextUtils.isEmpty(account.getIdToken())) {
-            Toast.makeText(this, "Google account token missing", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        AuthCredential credential = GoogleAuthProvider.getCredential(account.getIdToken(), null);
-        firebaseAuth.signInWithCredential(credential)
-                .addOnSuccessListener(result -> {
-                    String displayName = account.getDisplayName();
-                    if (TextUtils.isEmpty(displayName)) {
-                        displayName = account.getEmail();
-                    }
-                    String email = account.getEmail() == null ? "" : account.getEmail();
-                    String photo = account.getPhotoUrl() == null ? "" : account.getPhotoUrl().toString();
-                    handleGooglePartnerProfile(TextUtils.isEmpty(displayName) ? "ApnaServo Partner" : displayName, email, photo);
-                })
-                .addOnFailureListener(error -> {
-                    googleRegistrationRequested = false;
-                    String message = error == null ? "" : error.getMessage();
-                    showSupportInfoDialog(
-                            "Google Sign-In Failed",
-                            TextUtils.isEmpty(message)
-                                    ? "Google authentication could not be completed. Check the internet connection and try again."
-                                    : safeUserError(message)
-                    );
-                });
-    }
-
-    private void showGoogleSignInError(ApiException error) {
-        int statusCode = error == null ? -1 : error.getStatusCode();
-        if (statusCode == 12501) {
-            googleRegistrationRequested = false;
-            Toast.makeText(this, "Google sign-in cancelled", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        if (statusCode == 10) {
-            showSupportInfoDialog(
-                    "Google Sign-In Configuration",
-                    "This app build is not registered in Firebase. Add this build's SHA-1 and SHA-256 fingerprints, download the updated google-services.json, and rebuild the partner app."
+            showGoogleDiagnosticDialog(
+                    "Google Sign-In Setup",
+                    "Google client configuration",
+                    "Firebase Auth or the generated default_web_client_id is unavailable. "
+                            + "Use the google-services.json for com.apnaservo.partner, enable the Google provider in Firebase Authentication, "
+                            + "and register this build's SHA-1/SHA-256 certificate fingerprints."
             );
             return;
         }
-        if (statusCode == 7) {
-            Toast.makeText(this, "Google sign-in needs an internet connection", Toast.LENGTH_LONG).show();
+
+        GetGoogleIdOption googleIdOption = new GetGoogleIdOption.Builder()
+                .setFilterByAuthorizedAccounts(false)
+                .setServerClientId(webClientId)
+                .setAutoSelectEnabled(false)
+                .build();
+        GetCredentialRequest request = new GetCredentialRequest.Builder()
+                .addCredentialOption(googleIdOption)
+                .build();
+        if (!registrationRequested) {
+            prefs.edit().putBoolean(KEY_GOOGLE_LOGIN_PENDING, true).apply();
+        }
+        CredentialManager credentialManager = CredentialManager.create(this);
+        credentialManager.getCredentialAsync(
+                this,
+                request,
+                new android.os.CancellationSignal(),
+                ContextCompat.getMainExecutor(this),
+                new CredentialManagerCallback<GetCredentialResponse, GetCredentialException>() {
+                    @Override
+                    public void onResult(GetCredentialResponse response) {
+                    android.util.Log.i("PartnerGoogleSignIn", "Google credential selected");
+                    Credential credential = response.getCredential();
+                        if (!(credential instanceof CustomCredential)
+                                || !GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL.equals(credential.getType())) {
+                            googleRegistrationRequested = false;
+                            clearPendingGoogleLogin();
+                            showGoogleDiagnosticDialog(
+                                    "Google Sign-In Failed",
+                                    "Google account result",
+                                    "Google returned an unsupported credential type: " + credential.getType()
+                            );
+                            return;
+                        }
+                        try {
+                            GoogleIdTokenCredential googleCredential =
+                                    GoogleIdTokenCredential.createFrom(credential.getData());
+                            Uri photoUri = googleCredential.getProfilePictureUri();
+                            firebaseAuthWithGoogle(
+                                    googleCredential.getIdToken(),
+                                    googleCredential.getDisplayName(),
+                                    googleCredential.getId(),
+                                    photoUri == null ? "" : photoUri.toString()
+                            );
+                        } catch (RuntimeException error) {
+                            googleRegistrationRequested = false;
+                            clearPendingGoogleLogin();
+                            showGoogleDiagnosticDialog(
+                                    "Google Sign-In Failed",
+                                    "Google account result",
+                                    error
+                            );
+                        }
+                    }
+
+                    @Override
+                    public void onError(GetCredentialException error) {
+                        googleRegistrationRequested = false;
+                        clearPendingGoogleLogin();
+                        android.util.Log.w("PartnerGoogleSignIn", "Credential chooser returned an error", error);
+                        if (error instanceof GetCredentialCancellationException) {
+                            showGoogleDiagnosticDialog(
+                                    "Google Sign-In Interrupted",
+                                    "Google account picker",
+                                    "Google closed the account picker without returning an account. If you selected an account, try again and share this diagnostic if it repeats.\n"
+                                            + error.getClass().getName()
+                            );
+                            return;
+                        }
+                        String details = error instanceof NoCredentialException
+                                ? "No Google account credential was returned. Add a Google account to this device and try again.\n"
+                                        + error.getMessage()
+                                : error.getMessage();
+                        showGoogleDiagnosticDialog(
+                                "Google Sign-In Failed",
+                                "Google account picker",
+                                TextUtils.isEmpty(details) ? error.getClass().getName() : details
+                        );
+                    }
+                }
+        );
+    }
+
+    private void firebaseAuthWithGoogle(String idToken, String displayName, String email, String photo) {
+        if (TextUtils.isEmpty(idToken)) {
+            googleRegistrationRequested = false;
+            showGoogleDiagnosticDialog(
+                    "Google Sign-In Failed",
+                    "Google account result",
+                    "Google returned the selected account without an ID token. Verify the Web OAuth client ID and Firebase Google provider configuration."
+            );
             return;
         }
-        showSupportInfoDialog(
-                "Google Sign-In Failed",
-                "Google returned error " + statusCode + ". Please try again or choose a different Google account."
-        );
+        if (firebaseAuth == null) {
+            googleRegistrationRequested = false;
+            clearPendingGoogleLogin();
+            showGoogleDiagnosticDialog(
+                    "Google Sign-In Setup",
+                    "Firebase initialization",
+                    "Firebase Authentication did not initialize. Confirm that app/google-services.json matches com.apnaservo.partner."
+            );
+            return;
+        }
+        AuthCredential credential = GoogleAuthProvider.getCredential(idToken, null);
+        firebaseAuth.signInWithCredential(credential)
+                .addOnSuccessListener(result -> {
+                    String name = TextUtils.isEmpty(displayName) ? email : displayName;
+                    android.util.Log.i("PartnerGoogleSignIn", "Firebase credential accepted; resolving partner account");
+                    handleGooglePartnerProfile(
+                            TextUtils.isEmpty(name) ? "ApnaServo Partner" : name,
+                            email,
+                            photo
+                    );
+                })
+                .addOnFailureListener(error -> {
+                    googleRegistrationRequested = false;
+                    clearPendingGoogleLogin();
+                    android.util.Log.e("PartnerGoogleSignIn", "Firebase credential exchange failed", error);
+                    showGoogleDiagnosticDialog("Google Sign-In Failed", "Firebase credential exchange", error);
+                });
+    }
+
+    private void clearPendingGoogleLogin() {
+        if (prefs != null) {
+            prefs.edit().remove(KEY_GOOGLE_LOGIN_PENDING).apply();
+        }
+    }
+
+    private void showGoogleDiagnosticDialog(String title, String stage, Throwable error) {
+        StringBuilder details = new StringBuilder()
+                .append("Error type: ")
+                .append(error == null ? "Unknown" : error.getClass().getName());
+        String message = error == null ? "" : error.getMessage();
+        details.append("\nError message: ")
+                .append(TextUtils.isEmpty(message) ? "No message returned" : message);
+        showGoogleDiagnosticDialog(title, stage, details.toString());
+    }
+
+    private void showGoogleDiagnosticDialog(String title, String stage, String errorDetails) {
+        String details = TextUtils.isEmpty(errorDetails) ? "No error details returned." : errorDetails.trim();
+        details = details.replaceAll("(?i)(Bearer\\s+)[A-Za-z0-9._~+/=-]+", "$1[REDACTED]");
+        if (details.length() > 2400) details = details.substring(0, 2400) + "\n[truncated]";
+
+        String report = "ApnaServo Partner sign-in diagnostic\nStage: " + stage + "\n\n" + details;
+        AlertDialog dialog = new AlertDialog.Builder(this).create();
+        LinearLayout sheet = vertical();
+        sheet.setPadding(dp(20), dp(18), dp(20), dp(16));
+        sheet.setBackground(stroke(Color.WHITE, Color.rgb(250, 216, 225), dp(22)));
+        sheet.addView(text(title, 18, BLACK, true));
+        TextView message = text(report, 12, MUTED, false);
+        message.setTextIsSelectable(true);
+        message.setLineSpacing(dp(2), 1f);
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(false);
+        scroll.addView(message, new ScrollView.LayoutParams(-1, -2));
+        sheet.addView(scroll, margin(-1, 190, 0, 8, 0, 14));
+
+        LinearLayout actions = horizontal();
+        actions.setGravity(Gravity.CENTER_VERTICAL);
+        TextView copy = outlineButton("Copy error");
+        copy.setOnClickListener(view -> {
+            android.content.ClipboardManager clipboard =
+                    (android.content.ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (clipboard != null) {
+                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Sign-in diagnostic", report));
+                Toast.makeText(this, "Error details copied", Toast.LENGTH_SHORT).show();
+            } else {
+                Toast.makeText(this, "Could not access clipboard", Toast.LENGTH_SHORT).show();
+            }
+        });
+        actions.addView(copy, new LinearLayout.LayoutParams(0, dp(48), 1));
+        TextView close = roseButton("Close");
+        close.setOnClickListener(view -> dialog.dismiss());
+        LinearLayout.LayoutParams closeParams = new LinearLayout.LayoutParams(0, dp(48), 1);
+        closeParams.setMargins(dp(8), 0, 0, 0);
+        actions.addView(close, closeParams);
+        sheet.addView(actions);
+        dialog.setView(sheet);
+        showDialogSafely(dialog);
+        Window window = dialog.getWindow();
+        if (window != null) window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
     }
 
     private void handleGooglePartnerProfile(String displayName, String email, String photo) {
@@ -4447,6 +4972,7 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
                 Toast.makeText(this, "Complete registration to continue", Toast.LENGTH_SHORT).show();
                 showAuthForm("Register");
             } else {
+                clearPendingGoogleLogin();
                 showSupportInfoDialog("Partner Service Unavailable", "The partner service is still starting. Please try signing in again.");
             }
             return;
@@ -4456,63 +4982,11 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         // invitation first and startAuthenticatedStaffLookup falls back to the
         // regular owner profile when no staff invitation exists.
         if (!googleRegistrationRequested) {
+            android.util.Log.i("PartnerGoogleSignIn", "Looking up existing partner or staff account");
             startAuthenticatedStaffLookup();
             return;
         }
-        backendClient.fetchPartnerProfile(new BackendClient.JsonCallback() {
-            @Override
-            public void onSuccess(JSONObject object) {
-                JSONObject partner = object.optJSONObject("partner");
-                if (isRegisteredPartnerProfile(partner)) {
-                    googleRegistrationRequested = false;
-                    completeExistingGooglePartner(partner);
-                    Toast.makeText(MainActivity.this, "Google sign-in successful", Toast.LENGTH_SHORT).show();
-                } else if (googleRegistrationRequested) {
-                    googleRegistrationRequested = false;
-                    Toast.makeText(MainActivity.this, "Google account verified. Complete your partner registration.", Toast.LENGTH_SHORT).show();
-                    showAuthForm("Register");
-                } else {
-                    googleRegistrationRequested = false;
-                    showSupportInfoDialog(
-                            "Partner Account Not Found",
-                            "No approved or submitted partner profile is linked to this Google account. Tap Register as Partner to create one."
-                    );
-                }
-            }
-
-            @Override
-            public void onError(String message) {
-                googleRegistrationRequested = false;
-                showSupportInfoDialog(
-                        "Unable to Check Partner Account",
-                        safeUserError(message) + " Your account was not changed. Please retry Google sign-in."
-                );
-            }
-        });
-    }
-
-    private boolean isRegisteredPartnerProfile(JSONObject partner) {
-        if (partner == null) {
-            return false;
-        }
-        boolean hasIdentity = !TextUtils.isEmpty(partner.optString("phone", ""))
-                || !TextUtils.isEmpty(partner.optString("email", ""));
-        JSONArray categories = partner.optJSONArray("serviceCategory");
-        boolean hasServices = categories != null && categories.length() > 0;
-        return hasIdentity && hasServices;
-    }
-
-    private void completeExistingGooglePartner(JSONObject partner) {
-        Set<String> services = categoriesFromPartnerJson(partner.optJSONArray("serviceCategory"));
-        if (!services.isEmpty()) {
-            selectedSkills = services;
-            selectedSkill = firstPartnerSkill();
-        }
-        String name = partner.optString("name", pendingGoogleName);
-        String phone = partner.optString("phone", partnerPhone());
-        String email = partner.optString("email", pendingGoogleEmail);
-        String photo = partner.optString("photoUrl", pendingGooglePhoto);
-        finishPartnerLogin(name, phone, email, photo);
+        startAuthenticatedStaffLookup(true);
     }
 
     private Set<String> categoriesFromPartnerJson(JSONArray array) {
@@ -5256,26 +5730,202 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(BG);
 
+        // Center column: brand logo + an animated, premium "Powered by MALCHETRA Group" credit.
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.setGravity(Gravity.CENTER_HORIZONTAL);
+        root.addView(column, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+
         ImageView logo = new ImageView(this);
-        // The brand mark contains transparency. RGB_565 drops its alpha channel and
-        // renders a white rectangle around the logo on the warm dashboard surface.
-        logo.setImageResource(R.drawable.apna_servo_logo);
+        // Square brand artwork on a warm cream field that matches the splash BG, so it
+        // blends seamlessly. FIT_CENTER keeps the wordmark crisp at every density.
+        logo.setImageResource(R.drawable.apnaservo_brand_logo);
         logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
         logo.setAdjustViewBounds(true);
         logo.setAlpha(0f);
-        logo.setScaleX(0.985f);
-        logo.setScaleY(0.985f);
-        FrameLayout.LayoutParams logoParams = new FrameLayout.LayoutParams(dp(270), dp(96), Gravity.CENTER);
-        root.addView(logo, logoParams);
+        logo.setScaleX(0.94f);
+        logo.setScaleY(0.94f);
+        column.addView(logo, new LinearLayout.LayoutParams(dp(230), dp(230)));
 
+        // A slower, calmer logo reveal so the branded splash feels deliberate.
         logo.animate()
                 .alpha(1f)
                 .scaleX(1f)
                 .scaleY(1f)
-                .setDuration(520)
-                .setInterpolator(new AccelerateDecelerateInterpolator())
+                .setDuration(900)
+                .setInterpolator(new DecelerateInterpolator())
                 .start();
+
+        View branding = splashPoweredByBranding();
+        if (branding != null) {
+            LinearLayout.LayoutParams brandingParams = new LinearLayout.LayoutParams(-2, -2);
+            brandingParams.topMargin = dp(6);
+            column.addView(branding, brandingParams);
+        }
         return root;
+    }
+
+    /**
+     * Builds the animated "Powered by MALCHETRA Group" credit shown under the logo.
+     * Returns null when the admin has disabled it (cached from the last published config).
+     * Premium feel: a small muted prefix, a letter-spaced two-tone brand name with a
+     * repeating light-shimmer sweep, a soft accent glow pulse, and a float-up entrance.
+     */
+    private View splashPoweredByBranding() {
+        android.content.SharedPreferences brandPrefs = getSharedPreferences(SPLASH_BRANDING_PREFS, MODE_PRIVATE);
+        boolean enabled = brandPrefs.getBoolean(SPLASH_POWERED_BY_ENABLED, true);
+        if (!enabled) return null;
+        String prefix = brandPrefs.getString(SPLASH_POWERED_BY_PREFIX, "Powered by");
+        String brand = brandPrefs.getString(SPLASH_POWERED_BY_TEXT, "MALCHETRA Group");
+        if (prefix == null || prefix.trim().isEmpty()) prefix = "Powered by";
+        if (brand == null || brand.trim().isEmpty()) brand = "MALCHETRA Group";
+
+        final int inkMuted = Color.rgb(150, 142, 150);
+        final int accent = ROSE;
+
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setGravity(Gravity.CENTER_HORIZONTAL);
+
+        TextView prefixView = new TextView(this);
+        prefixView.setText(prefix.trim().toUpperCase(Locale.getDefault()));
+        prefixView.setTextColor(inkMuted);
+        prefixView.setTextSize(9.5f);
+        prefixView.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+        prefixView.setLetterSpacing(0.24f);
+        prefixView.setGravity(Gravity.CENTER);
+        wrap.addView(prefixView, new LinearLayout.LayoutParams(-2, -2));
+
+        final ShimmerBrandTextView brandView = new ShimmerBrandTextView(this, brand.trim(), accent);
+        LinearLayout.LayoutParams brandParams = new LinearLayout.LayoutParams(-2, -2);
+        brandParams.topMargin = dp(4);
+        wrap.addView(brandView, brandParams);
+
+        // Slower and later than the logo for a calm, premium build-up.
+        wrap.setAlpha(0f);
+        wrap.setTranslationY(dp(14));
+        wrap.animate()
+                .alpha(1f)
+                .translationY(0f)
+                .setStartDelay(780L)
+                .setDuration(900L)
+                .setInterpolator(new DecelerateInterpolator())
+                .withEndAction(brandView::startShimmer)
+                .start();
+        return wrap;
+    }
+
+    /**
+     * A premium brand credit: a two-tone, letter-spaced serif word painted once, with a
+     * soft highlight band that sweeps across on a gentle loop and a subtle accent glow that
+     * breathes. Drawn on its own paint so it stays crisp and cheap; it pauses on detach.
+     */
+    private final class ShimmerBrandTextView extends android.view.View {
+        private final android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private final String text;
+        private final int accent;
+        private final int inkBrand = Color.rgb(28, 24, 36);
+        private final int splitIndex;
+        private final float letterSpacingPx;
+        private android.animation.ValueAnimator shimmer;
+        private float sweep = -0.4f;
+        private float glow = 0f;
+
+        ShimmerBrandTextView(android.content.Context context, String brand, int accentColor) {
+            super(context);
+            this.text = brand.toUpperCase(Locale.getDefault());
+            this.accent = accentColor;
+            int space = text.indexOf(' ');
+            this.splitIndex = space > 0 ? space : text.length();
+            // Clean modern sans-serif (not serif) for a crisp, premium credit line.
+            paint.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            paint.setTextSize(sp(15f));
+            paint.setTextAlign(android.graphics.Paint.Align.LEFT);
+            this.letterSpacingPx = sp(15f) * 0.18f;
+            setLayerType(View.LAYER_TYPE_SOFTWARE, null);
+        }
+
+        private float sp(float value) {
+            return value * getResources().getDisplayMetrics().scaledDensity;
+        }
+
+        private float measureSpaced(String s) {
+            float width = 0f;
+            for (int i = 0; i < s.length(); i++) {
+                width += paint.measureText(s, i, i + 1);
+                if (i < s.length() - 1) width += letterSpacingPx;
+            }
+            return width;
+        }
+
+        @Override protected void onMeasure(int widthSpec, int heightSpec) {
+            int w = Math.round(measureSpaced(text)) + 1;
+            android.graphics.Paint.FontMetrics fm = paint.getFontMetrics();
+            int h = Math.round(fm.bottom - fm.top) + dp(4);
+            setMeasuredDimension(resolveSize(w, widthSpec), resolveSize(h, heightSpec));
+        }
+
+        @Override protected void onDraw(android.graphics.Canvas canvas) {
+            android.graphics.Paint.FontMetrics fm = paint.getFontMetrics();
+            float baseline = -fm.top + dp(2);
+            float totalWidth = measureSpaced(text);
+
+            if (glow > 0f) {
+                paint.setShader(null);
+                paint.setColor(accent);
+                paint.setShadowLayer(dp(7) * glow, 0f, 0f,
+                        Color.argb(Math.round(120 * glow), Color.red(accent), Color.green(accent), Color.blue(accent)));
+            } else {
+                paint.clearShadowLayer();
+            }
+
+            float x = 0f;
+            for (int i = 0; i < text.length(); i++) {
+                paint.setShader(null);
+                paint.setColor(i < splitIndex ? inkBrand : accent);
+                canvas.drawText(text, i, i + 1, x, baseline, paint);
+                x += paint.measureText(text, i, i + 1) + letterSpacingPx;
+            }
+            paint.clearShadowLayer();
+
+            float centre = sweep * totalWidth;
+            float band = totalWidth * 0.26f;
+            int highlight = Color.argb(230, 255, 255, 255);
+            android.graphics.LinearGradient shine = new android.graphics.LinearGradient(
+                    centre - band, 0, centre + band, 0,
+                    new int[]{Color.TRANSPARENT, highlight, Color.TRANSPARENT},
+                    new float[]{0f, 0.5f, 1f}, android.graphics.Shader.TileMode.CLAMP);
+            paint.setShader(shine);
+            paint.setColor(Color.WHITE);
+            x = 0f;
+            for (int i = 0; i < text.length(); i++) {
+                canvas.drawText(text, i, i + 1, x, baseline, paint);
+                x += paint.measureText(text, i, i + 1) + letterSpacingPx;
+            }
+            paint.setShader(null);
+        }
+
+        void startShimmer() {
+            if (shimmer != null) return;
+            shimmer = android.animation.ValueAnimator.ofFloat(0f, 1f);
+            // Slower, gentler loop so the shine glides across rather than flicking past.
+            shimmer.setDuration(3400L);
+            shimmer.setStartDelay(220L);
+            shimmer.setRepeatCount(android.animation.ValueAnimator.INFINITE);
+            shimmer.setInterpolator(new android.view.animation.LinearInterpolator());
+            shimmer.addUpdateListener(animation -> {
+                float t = (float) animation.getAnimatedValue();
+                sweep = t < 0.6f ? -0.4f + (t / 0.6f) * 1.8f : 1.4f;
+                glow = (float) Math.max(0, Math.sin(Math.min(t, 0.6f) / 0.6f * Math.PI)) * 0.9f;
+                invalidate();
+            });
+            shimmer.start();
+        }
+
+        @Override protected void onDetachedFromWindow() {
+            if (shimmer != null) { shimmer.cancel(); shimmer = null; }
+            super.onDetachedFromWindow();
+        }
     }
 
     private View appShell() {
@@ -5297,11 +5947,13 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         scroll.setSmoothScrollingEnabled(true);
         scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
         scroll.setVerticalScrollBarEnabled(false);
-        scroll.setPadding(0, 0, 0, dp(76));
+        // Reserve enough space for the pinned bottom nav (64dp bar + 8dp bottom
+        // margin + shadow) so the last content items never hide behind it.
+        scroll.setPadding(0, 0, 0, dp(84));
         content = vertical();
         content.setClipChildren(false);
         content.setClipToPadding(false);
-        content.setPadding(dp(16), dp(20), dp(16), dp(8));
+        content.setPadding(dp(16), dp(20), dp(16), dp(12));
         scroll.addView(content, new ScrollView.LayoutParams(-1, -2));
         page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
 
@@ -5309,8 +5961,8 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         bottomNavigation = nav;
         boolean laundryOwnerShell = !isStaffSession() && isLaundryPartnerAccount();
         nav.setGravity(Gravity.CENTER);
-        nav.setPadding(dp(10), dp(8), dp(10), dp(8));
-        nav.setBackground(stroke(Color.argb(250, 255, 255, 255), Color.rgb(238, 229, 226), laundryOwnerShell ? 0 : dp(28)));
+        nav.setPadding(dp(10), dp(4), dp(10), dp(4));
+        nav.setBackground(stroke(Color.argb(250, 255, 255, 255), Color.rgb(238, 229, 226), laundryOwnerShell ? 0 : dp(24)));
         nav.setElevation(laundryOwnerShell ? dp(6) : dp(18));
         nav.setClipChildren(false);
         nav.setClipToPadding(false);
@@ -5323,17 +5975,269 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         bookingsTab.setOnClickListener(view -> showBookings());
         if (earningsTab != null) earningsTab.setOnClickListener(view -> showEarnings());
         profileTab.setOnClickListener(view -> showProfile());
-        nav.addView(homeTab, new LinearLayout.LayoutParams(0, dp(58), 1));
-        if (featureEnabled("partner_booking_management")) nav.addView(bookingsTab, new LinearLayout.LayoutParams(0, dp(58), 1));
-        if (earningsTab != null && featureEnabled("partner_earnings")) nav.addView(earningsTab, new LinearLayout.LayoutParams(0, dp(58), 1));
-        if (featureEnabled("partner_profile")) nav.addView(profileTab, new LinearLayout.LayoutParams(0, dp(58), 1));
-        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(-1, dp(76), Gravity.BOTTOM);
+        nav.addView(homeTab, new LinearLayout.LayoutParams(0, dp(50), 1));
+        if (featureEnabled("partner_booking_management")) nav.addView(bookingsTab, new LinearLayout.LayoutParams(0, dp(50), 1));
+        if (earningsTab != null && featureEnabled("partner_earnings")) nav.addView(earningsTab, new LinearLayout.LayoutParams(0, dp(50), 1));
+        if (featureEnabled("partner_profile")) nav.addView(profileTab, new LinearLayout.LayoutParams(0, dp(50), 1));
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(-1, dp(64), Gravity.BOTTOM);
         if (!laundryOwnerShell) {
             params.setMargins(dp(12), 0, dp(12), dp(8));
         }
         root.addView(nav, params);
         root.post(this::installPartnerKeyboardLift);
         return root;
+    }
+
+    // =====================================================================
+    // Availability (slot) declaration
+    // =====================================================================
+    private static final String KEY_AVAILABILITY_CACHE = "partner_availability_cache_v1";
+    private static final String KEY_AVAILABILITY_PROMPTED_DATE = "partner_availability_prompted_date_v1";
+    private static final String[] AVAIL_SLOT_KEYS = {"morning", "afternoon", "evening"};
+    private static final String[] AVAIL_SLOT_LABELS = {"Morning", "Afternoon", "Evening"};
+    private static final String[] AVAIL_SLOT_TIMES = {"6am – 12pm", "12pm – 5pm", "5pm – 10pm"};
+
+    /** Returns today's and tomorrow's date strings in IST ("yyyy-MM-dd"). */
+    private String[] availabilityDates() {
+        SimpleDateFormat fmt = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
+        fmt.setTimeZone(TimeZone.getTimeZone("Asia/Kolkata"));
+        Calendar cal = Calendar.getInstance(TimeZone.getTimeZone("Asia/Kolkata"));
+        String today = fmt.format(cal.getTime());
+        cal.add(Calendar.DAY_OF_MONTH, 1);
+        String tomorrow = fmt.format(cal.getTime());
+        return new String[]{today, tomorrow};
+    }
+
+    /**
+     * Loads the locally cached availability as a map date -> {slot -> boolean}.
+     * Prunes any entry whose date is not today/tomorrow.
+     */
+    private JSONObject loadAvailabilityCache() {
+        JSONObject result = new JSONObject();
+        String[] dates = availabilityDates();
+        Set<String> allowed = new HashSet<>(Arrays.asList(dates));
+        try {
+            String raw = prefs.getString(KEY_AVAILABILITY_CACHE, "");
+            if (!TextUtils.isEmpty(raw)) {
+                JSONObject stored = new JSONObject(raw);
+                java.util.Iterator<String> keys = stored.keys();
+                while (keys.hasNext()) {
+                    String date = keys.next();
+                    if (allowed.contains(date)) {
+                        result.put(date, stored.optJSONObject(date));
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return result;
+    }
+
+    private void saveAvailabilityCache(JSONObject cache) {
+        prefs.edit().putString(KEY_AVAILABILITY_CACHE, cache == null ? "" : cache.toString()).apply();
+    }
+
+    private boolean availabilityHasAnySlot() {
+        JSONObject cache = loadAvailabilityCache();
+        java.util.Iterator<String> keys = cache.keys();
+        while (keys.hasNext()) {
+            JSONObject day = cache.optJSONObject(keys.next());
+            if (day == null) continue;
+            for (String slot : AVAIL_SLOT_KEYS) {
+                if (day.optBoolean(slot, false)) return true;
+            }
+        }
+        return false;
+    }
+
+    /** Compact dashboard card summarising declared slots with an Update button. */
+    private View availabilityCard() {
+        LinearLayout card = vertical();
+        card.setPadding(dp(14), dp(14), dp(14), dp(14));
+        card.setBackground(stroke(Color.WHITE, Color.rgb(246, 226, 230), dp(22)));
+        card.setElevation(dp(7));
+
+        LinearLayout header = horizontal();
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout titleCopy = vertical();
+        titleCopy.addView(text("Your Availability", 16, BLACK, true));
+        titleCopy.addView(text("Set the slots you can take jobs in", 11, MUTED, false), margin(-1, -2, 0, 2, 0, 0));
+        header.addView(titleCopy, new LinearLayout.LayoutParams(0, -2, 1));
+        TextView update = text("Update", 13, Color.WHITE, true);
+        update.setGravity(Gravity.CENTER);
+        update.setPadding(dp(18), dp(8), dp(18), dp(8));
+        update.setBackground(round(ROSE, dp(16)));
+        update.setOnClickListener(view -> showAvailabilityScreen());
+        addPressAnimation(update);
+        header.addView(update, new LinearLayout.LayoutParams(-2, -2));
+        card.addView(header, margin(-1, -2, 0, 0, 0, 10));
+
+        JSONObject cache = loadAvailabilityCache();
+        String[] dates = availabilityDates();
+        String[] dayNames = {"Today", "Tomorrow"};
+        boolean anySlot = false;
+        for (int d = 0; d < dates.length; d++) {
+            JSONObject day = cache.optJSONObject(dates[d]);
+            List<String> on = new ArrayList<>();
+            if (day != null) {
+                for (int s = 0; s < AVAIL_SLOT_KEYS.length; s++) {
+                    if (day.optBoolean(AVAIL_SLOT_KEYS[s], false)) on.add(AVAIL_SLOT_LABELS[s]);
+                }
+            }
+            if (!on.isEmpty()) anySlot = true;
+            LinearLayout row = horizontal();
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(2), dp(5), dp(2), dp(5));
+            row.addView(text(dayNames[d], 12, MUTED, true), new LinearLayout.LayoutParams(dp(78), -2));
+            row.addView(text(on.isEmpty() ? "Not set" : TextUtils.join(", ", on), 13, on.isEmpty() ? MUTED : BLACK, !on.isEmpty()),
+                    new LinearLayout.LayoutParams(0, -2, 1));
+            card.addView(row);
+        }
+        if (!anySlot) {
+            TextView hint = text("Tip: set your slots so customers can book you for later.", 11, ROSE, false);
+            card.addView(hint, margin(-1, -2, 0, 6, 0, 0));
+        }
+        return card;
+    }
+
+    /** Full-screen editor with checkboxes for today + tomorrow × 3 slots. */
+    private void showAvailabilityScreen() {
+        if (!isPartnerApproved()) {
+            Toast.makeText(this, partnerApprovalMessage(), Toast.LENGTH_LONG).show();
+            return;
+        }
+        enterScreen("availability");
+        activeTab = "availability";
+        updateNav();
+        clearContentForScreen("availability");
+        content.setBackgroundColor(Color.rgb(255, 253, 253));
+
+        LinearLayout intro = vertical();
+        intro.setPadding(dp(4), dp(16), dp(4), dp(10));
+        intro.addView(text("When are you available?", 21, BLACK, true));
+        TextView sub = text("Pick the slots you can accept jobs in for today and tomorrow. Customers booking for later will only reach partners available in that slot.", 13, MUTED, false);
+        sub.setLineSpacing(dp(3), 1f);
+        intro.addView(sub, margin(-1, -2, 0, 6, 0, 0));
+        content.addView(intro);
+
+        JSONObject cache = loadAvailabilityCache();
+        String[] dates = availabilityDates();
+        String[] dayNames = {"Today", "Tomorrow"};
+        // selected[dayIndex][slotIndex]
+        final boolean[][] selected = new boolean[dates.length][AVAIL_SLOT_KEYS.length];
+        for (int d = 0; d < dates.length; d++) {
+            JSONObject day = cache.optJSONObject(dates[d]);
+            for (int s = 0; s < AVAIL_SLOT_KEYS.length; s++) {
+                selected[d][s] = day != null && day.optBoolean(AVAIL_SLOT_KEYS[s], false);
+            }
+        }
+
+        for (int d = 0; d < dates.length; d++) {
+            final int dayIndex = d;
+            LinearLayout dayCard = vertical();
+            dayCard.setPadding(dp(14), dp(12), dp(14), dp(12));
+            dayCard.setBackground(stroke(Color.WHITE, Color.rgb(246, 226, 230), dp(18)));
+            dayCard.setElevation(dp(4));
+            dayCard.addView(text(dayNames[d], 15, ROSE, true));
+            dayCard.addView(text(dates[d], 11, MUTED, false), margin(-1, -2, 0, 1, 0, 8));
+
+            for (int s = 0; s < AVAIL_SLOT_KEYS.length; s++) {
+                final int slotIndex = s;
+                LinearLayout slotRow = horizontal();
+                slotRow.setGravity(Gravity.CENTER_VERTICAL);
+                slotRow.setPadding(dp(12), dp(11), dp(12), dp(11));
+                LinearLayout slotCopy = vertical();
+                slotCopy.addView(text(AVAIL_SLOT_LABELS[s], 14, BLACK, true));
+                slotCopy.addView(text(AVAIL_SLOT_TIMES[s], 11, MUTED, false), margin(-1, -2, 0, 1, 0, 0));
+                slotRow.addView(slotCopy, new LinearLayout.LayoutParams(0, -2, 1));
+                final TextView tick = text(selected[d][s] ? "\u25C9" : "\u25CB", 26,
+                        selected[d][s] ? ROSE : Color.rgb(190, 184, 185), false);
+                tick.setGravity(Gravity.CENTER);
+                slotRow.addView(tick, new LinearLayout.LayoutParams(dp(40), dp(40)));
+                applyAvailabilitySlotStyle(slotRow, tick, selected[d][s]);
+                slotRow.setOnClickListener(view -> {
+                    selected[dayIndex][slotIndex] = !selected[dayIndex][slotIndex];
+                    tick.setText(selected[dayIndex][slotIndex] ? "\u25C9" : "\u25CB");
+                    tick.setTextColor(selected[dayIndex][slotIndex] ? ROSE : Color.rgb(190, 184, 185));
+                    applyAvailabilitySlotStyle(slotRow, tick, selected[dayIndex][slotIndex]);
+                });
+                addPressAnimation(slotRow);
+                dayCard.addView(slotRow, margin(-1, -2, 0, 0, 0, 8));
+            }
+            content.addView(dayCard, margin(-1, -2, 0, 0, 0, 14));
+        }
+
+        TextView save = roseButton("\u2713  Save Availability");
+        save.setOnClickListener(view -> {
+            save.setEnabled(false);
+            save.setText("Saving...");
+            submitAvailability(dates, selected, save);
+        });
+        content.addView(save, margin(-1, 56, 4, 6, 4, 4));
+
+        TextView back = text("Back", 14, MUTED, true);
+        back.setGravity(Gravity.CENTER);
+        back.setOnClickListener(view -> showDashboard());
+        content.addView(back, margin(-1, 44, 0, 4, 0, 10));
+    }
+
+    private void applyAvailabilitySlotStyle(LinearLayout row, TextView tick, boolean active) {
+        row.setBackground(stroke(active ? Color.rgb(255, 248, 250) : Color.WHITE,
+                active ? ROSE : Color.rgb(241, 229, 232), dp(13)));
+        row.setElevation(active ? dp(2) : 0f);
+        tick.setText(active ? "\u25C9" : "\u25CB");
+        tick.setTextColor(active ? ROSE : Color.rgb(190, 184, 185));
+    }
+
+    private void submitAvailability(String[] dates, boolean[][] selected, TextView saveButton) {
+        JSONArray slots = new JSONArray();
+        JSONObject cache = new JSONObject();
+        try {
+            for (int d = 0; d < dates.length; d++) {
+                JSONObject day = new JSONObject();
+                day.put("date", dates[d]);
+                for (int s = 0; s < AVAIL_SLOT_KEYS.length; s++) {
+                    day.put(AVAIL_SLOT_KEYS[s], selected[d][s]);
+                }
+                slots.put(day);
+                cache.put(dates[d], day);
+            }
+        } catch (Exception ignored) {
+        }
+
+        if (backendClient == null) {
+            Toast.makeText(this, "Service unavailable. Reconnect and try again.", Toast.LENGTH_LONG).show();
+            if (saveButton != null) { saveButton.setEnabled(true); saveButton.setText("\u2713  Save Availability"); }
+            return;
+        }
+        final JSONObject cacheToStore = cache;
+        backendClient.saveAvailability(slots, new BackendClient.JsonCallback() {
+            @Override public void onSuccess(JSONObject object) {
+                saveAvailabilityCache(cacheToStore);
+                prefs.edit().putString(KEY_AVAILABILITY_PROMPTED_DATE, availabilityDates()[0]).apply();
+                Toast.makeText(MainActivity.this, "Availability saved", Toast.LENGTH_SHORT).show();
+                showDashboard();
+            }
+
+            @Override public void onError(String message) {
+                if (saveButton != null) { saveButton.setEnabled(true); saveButton.setText("\u2713  Save Availability"); }
+                Toast.makeText(MainActivity.this, "Could not save: " + message, Toast.LENGTH_LONG).show();
+            }
+        });
+    }
+
+    /**
+     * Prompt the partner once per day (after going online) to set availability
+     * if they have not declared any slot for today yet.
+     */
+    private void maybePromptAvailability() {
+        if (!isPartnerApproved() || isStaffSession()) return;
+        String today = availabilityDates()[0];
+        String promptedDate = prefs.getString(KEY_AVAILABILITY_PROMPTED_DATE, "");
+        if (today.equals(promptedDate)) return;
+        if (availabilityHasAnySlot()) return;
+        prefs.edit().putString(KEY_AVAILABILITY_PROMPTED_DATE, today).apply();
+        showAvailabilityScreen();
     }
 
     private void showDashboard() {
@@ -5365,6 +6269,17 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
             return;
         }
         content.addView(dashboardTopBar(), margin(-1, -2, 0, 0, 0, 16));
+        // Subscription button: shown at the very top of home (right under the
+        // top bar) for non-cleaning partners. It shows the plan is active with a
+        // "10 days free" line and a live daily "X days left" countdown from
+        // login, and opens the full My Plan screen on tap.
+        View subscriptionButton = subscriptionHomeButton();
+        if (subscriptionButton != null) content.addView(subscriptionButton, margin(-1, -2, 0, 0, 0, 16));
+        // Subscription/billing status is surfaced at the very top of the home
+        // screen (right under the top bar) so partners always see their plan
+        // state before anything else.
+        View billingBanner = subscriptionGateBanner();
+        if (billingBanner != null) content.addView(billingBanner, margin(-1, -2, 0, 0, 0, 16));
         AppControlRepository.AppConfig remoteUi = appControlRepository == null ? null : appControlRepository.current();
         if (remoteUi != null && (!TextUtils.isEmpty(remoteUi.uiHomeTitle) || !TextUtils.isEmpty(remoteUi.uiHomeSubtitle))) {
             LinearLayout remoteCard = card(16);
@@ -5373,6 +6288,9 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
             content.addView(remoteCard, margin(-1, -2, 0, 0, 0, 14));
         }
         if (remoteUi == null || remoteUi.uiSectionVisible("online")) content.addView(onlineCard(), margin(-1, -2, 0, 0, 0, 16));
+        if (isPartnerApproved()) {
+            content.addView(availabilityCard(), margin(-1, -2, 0, 0, 0, 16));
+        }
         if (!isPartnerApproved()) {
             content.addView(approvalStatusCard(), margin(-1, -2, 0, 0, 0, 16));
         }
@@ -7399,6 +8317,7 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
             return;
         }
         stopIncomingRequestAlert();
+        if (booking != null) arrivalDialogBookingIds.remove(booking.id);
         enterScreen("request", booking == null ? "" : booking.id);
         activeTab = "request";
         updateNav();
@@ -7475,6 +8394,9 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
             content.addView(partnerLocationChangeCard(booking), margin(-1, -2, 0, 0, 0, 12));
         }
         content.addView(bookingDetailPanel(booking), margin(-1, -2, 0, 0, 0, 10));
+        if (isCleaningOwnerBooking(booking)) {
+            content.addView(cleaningHelperCard(booking, true), margin(-1, -2, 0, 0, 0, 12));
+        }
         content.addView(bookingAcceptedBanner(), margin(-1, 46, 0, 0, 0, 14));
         resetMainScroll();
     }
@@ -8069,6 +8991,333 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         if (partnerBillingStatus == null && !partnerBillingLoading) loadPartnerBillingStatus();
     }
 
+    // Dedicated "My Plan" screen reachable from Profile. Explains the
+    // monetization model in plain language and shows the live billing card.
+    private void showPartnerPlanScreen() {
+        if (!isPartnerApproved()) {
+            setContentView(verificationStatusScreen());
+            return;
+        }
+        enterScreen("plan");
+        activeTab = "profile";
+        updateNav();
+        clearContentForScreen("plan");
+        content.addView(profileScreenTopBar("My Plan", "How your billing works", 0, null), margin(-1, -2, 0, 0, 0, 18));
+        content.addView(partnerPlanExplainerCard(), margin(-1, -2, 0, 0, 0, 14));
+        content.addView(partnerBillingCard(), margin(-1, -2, 0, 0, 0, 14));
+        content.addView(new View(this), margin(-1, 24, 0, 0, 0, 0));
+        if (partnerBillingStatus == null && !partnerBillingLoading) loadPartnerBillingStatus();
+        resetMainScroll();
+    }
+
+    // Plain-language "how it works" card, tailored to the partner's model.
+    private View partnerPlanExplainerCard() {
+        LinearLayout card = vertical();
+        card.setPadding(dp(18), dp(16), dp(18), dp(16));
+        card.setBackground(stroke(Color.WHITE, Color.rgb(235, 215, 220), dp(18)));
+        card.addView(text("How your plan works", 16, BLACK, true));
+
+        if (partnerBillingStatus == null) {
+            card.addView(text(partnerBillingLoading ? "Loading your plan..." : "Plan details unavailable right now.", 12, MUTED, false), margin(-1, -2, 0, 8, 0, 0));
+            return card;
+        }
+
+        String model = partnerBillingStatus.optString("billingModel",
+                partnerBillingStatus.optString("kind", "subscription"));
+        boolean withinTrial = partnerBillingStatus.optBoolean("withinTrial", false);
+        int trialDaysLeft = partnerBillingStatus.optInt("trialDaysRemaining", 0);
+        int freeTrialDays = partnerBillingStatus.optInt("freeTrialDays", 15);
+
+        if ("commission".equals(model)) {
+            int percent = partnerBillingStatus.optInt("cleaningCommissionPercent",
+                    (int) Math.round(partnerBillingStatus.optDouble("cleaningCommissionRate", 0.25) * 100));
+            card.addView(planBullet("No monthly subscription", "As a cleaning partner you never pay a subscription fee."));
+            card.addView(planBullet("Commission per job", "The platform keeps " + percent + "% of each completed job. The rest is yours."));
+            card.addView(planBullet("First " + freeTrialDays + " days free", withinTrial
+                    ? ("You are in the free launch period — 0% fee. " + trialDaysLeft + (trialDaysLeft == 1 ? " day left." : " days left."))
+                    : ("The free launch period is over, so the " + percent + "% fee now applies.")));
+            card.addView(planBullet("You always get bookings", "Cleaning partners keep receiving booking requests regardless of billing."));
+        } else {
+            double subscriptionAmount = partnerBillingStatus.optDouble("subscriptionAmount",
+                    partnerBillingStatus.optDouble("amount", 299));
+            card.addView(planBullet("Monthly subscription", "Pay " + money(subscriptionAmount) + " per month to keep receiving booking requests. It is a flat fee — it does not depend on how many bookings you get."));
+            card.addView(planBullet("First " + freeTrialDays + " days free", withinTrial
+                    ? ("You are in the free launch period — you receive bookings free. " + trialDaysLeft + (trialDaysLeft == 1 ? " day left." : " days left."))
+                    : "The free launch period is over."));
+            card.addView(planBullet("Keep it active", "If your subscription expires you stop receiving new bookings until you pay again."));
+        }
+        return card;
+    }
+
+    private View planBullet(String title, String body) {
+        LinearLayout row = horizontal();
+        row.setPadding(0, dp(9), 0, 0);
+        TextView dot = text("\u2022", 14, ROSE, true);
+        dot.setPadding(0, 0, dp(8), 0);
+        row.addView(dot, new LinearLayout.LayoutParams(dp(16), -2));
+        LinearLayout copy = vertical();
+        copy.addView(text(title, 13, BLACK, true));
+        copy.addView(text(body, 12, MUTED, false), margin(-1, -2, 0, 2, 0, 0));
+        row.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
+        return row;
+    }
+
+    // ── Subscription free-trial countdown (remote-controlled) ────────────────
+    // Live free-trial length from the App Control "subscription" settings,
+    // falling back to the built-in default when remote config is unavailable.
+    private int subscriptionFreeTrialDays() {
+        AppControlRepository.AppConfig config = appControlRepository == null ? null : appControlRepository.current();
+        if (config != null) return Math.max(0, config.subscriptionFreeTrialDays);
+        return SUBSCRIPTION_FREE_TRIAL_DAYS;
+    }
+
+    // Live monthly amount from remote config, with a safe fallback.
+    private int subscriptionConfiguredAmount() {
+        AppControlRepository.AppConfig config = appControlRepository == null ? null : appControlRepository.current();
+        if (config != null && config.subscriptionMonthlyAmount > 0) return config.subscriptionMonthlyAmount;
+        return SUBSCRIPTION_MONTHLY_AMOUNT_FALLBACK;
+    }
+
+    // Remote master switch for the whole subscription button.
+    private boolean subscriptionRemoteEnabled() {
+        AppControlRepository.AppConfig config = appControlRepository == null ? null : appControlRepository.current();
+        return config == null || config.subscriptionEnabled;
+    }
+
+    // Records the moment the free trial starts (the partner's login).
+    // Set once; later logins never reset it.
+    private void markSubscriptionTrialStart() {
+        if (prefs == null) return;
+        if (prefs.getLong(KEY_SUBSCRIPTION_TRIAL_START_AT, 0L) <= 0L) {
+            prefs.edit().putLong(KEY_SUBSCRIPTION_TRIAL_START_AT, System.currentTimeMillis()).apply();
+        }
+    }
+
+    // Days still left in the free trial, counted from login. Never negative.
+    // Trial length comes from remote config. Fail-safe: never show a partner
+    // as already expired if the start was somehow not recorded yet.
+    private int subscriptionTrialDaysLeft() {
+        int trialDays = subscriptionFreeTrialDays();
+        if (prefs == null) return trialDays;
+        long startAt = prefs.getLong(KEY_SUBSCRIPTION_TRIAL_START_AT, 0L);
+        if (startAt <= 0L) {
+            markSubscriptionTrialStart();
+            return trialDays;
+        }
+        long elapsedMs = System.currentTimeMillis() - startAt;
+        if (elapsedMs < 0L) elapsedMs = 0L;
+        long daysElapsed = elapsedMs / (24L * 60L * 60L * 1000L);
+        long left = trialDays - daysElapsed;
+        if (left < 0L) left = 0L;
+        if (left > trialDays) left = trialDays;
+        return (int) left;
+    }
+
+    // True when this partner should see the subscription button. Cleaning /
+    // "canvas cleaning" partners run on the commission model and are never
+    // charged a subscription, so they are excluded.
+    private boolean shouldShowSubscriptionButton() {
+        if (!SUBSCRIPTION_ACTIVE) return false;
+        if (!subscriptionRemoteEnabled()) return false;
+        if (isStaffSession()) return false;
+        if ("cleaning".equals(firstPartnerSkill())) return false;
+        if (selectedSkills != null && selectedSkills.contains("cleaning")) return false;
+        // The backend commission model also marks cleaning-style partners.
+        if (partnerBillingStatus != null) {
+            String model = partnerBillingStatus.optString("billingModel",
+                    partnerBillingStatus.optString("kind", ""));
+            if ("commission".equals(model)) return false;
+        }
+        return true;
+    }
+
+    // Monthly subscription amount shown on the home button. Prefers the
+    // backend-provided amount, falling back to the app default (₹299).
+    private double subscriptionMonthlyAmount() {
+        if (partnerBillingStatus != null) {
+            double amt = partnerBillingStatus.optDouble("subscriptionAmount",
+                    partnerBillingStatus.optDouble("amount", 0));
+            if (amt > 0) return amt;
+        }
+        return subscriptionConfiguredAmount();
+    }
+
+    // The home-screen subscription button.
+    // - During the free trial it shows "N days free · X days left" (countdown
+    //   from login) and opens My Plan on tap.
+    // - When the trial is 0/over (paid state) it shows a "Subscribe now" button
+    //   that launches the Cashfree subscription payment flow so the paid model
+    //   can be tested end to end.
+    // Returns null when it should not be shown (disabled, staff, or
+    // cleaning/commission partner).
+    private View subscriptionHomeButton() {
+        if (!shouldShowSubscriptionButton()) return null;
+
+        AppControlRepository.AppConfig sc = appControlRepository == null ? null : appControlRepository.current();
+
+        int trialDays = subscriptionFreeTrialDays();
+        boolean trialEnabled = trialDays > 0;
+        int daysLeft = trialEnabled ? subscriptionTrialDaysLeft() : 0;
+        boolean inTrial = trialEnabled && daysLeft > 0;
+
+        // Remote-controlled presentation (all fall back to sensible defaults).
+        String subLabel = scText(sc == null ? null : sc.subscriptionLabel, "Subscription");
+        String badgeEmoji = scText(sc == null ? null : sc.subscriptionBadgeEmoji, "\u2B50");
+        String trialStatus = scText(sc == null ? null : sc.subscriptionTrialStatusText, "Active \u00B7 Free trial running");
+        String paidStatus = scText(sc == null ? null : sc.subscriptionPaidStatusText, "Subscribe to keep getting bookings");
+        String payBtnText = scText(sc == null ? null : sc.subscriptionPayButtonText, "Subscribe now");
+        boolean showCountdown = sc == null || sc.subscriptionShowCountdown;
+        boolean showPayButton = sc == null || sc.subscriptionShowPayButton;
+        boolean openPlanOnTap = sc == null || sc.subscriptionOpenPlanOnTap;
+        int bgColor = safeParseColor(sc == null ? null : sc.subscriptionCardBgColor, Color.rgb(255, 245, 248));
+        int borderColor = safeParseColor(sc == null ? null : sc.subscriptionCardBorderColor, Color.rgb(240, 190, 204));
+        int accent = safeParseColor(sc == null ? null : sc.subscriptionAccentColor, ROSE_DARK);
+
+        LinearLayout card = vertical();
+        card.setPadding(dp(16), dp(14), dp(16), dp(14));
+        card.setBackground(stroke(bgColor, borderColor, dp(18)));
+
+        // Header row: badge + title/status + chevron.
+        LinearLayout headerRow = horizontal();
+        headerRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView badge = text(badgeEmoji, 20, Color.WHITE, true);
+        badge.setGravity(Gravity.CENTER);
+        badge.setBackground(gradient(ROSE, ROSE_DARK, dp(13)));
+        headerRow.addView(badge, new LinearLayout.LayoutParams(dp(46), dp(46)));
+
+        LinearLayout copy = vertical();
+        copy.setPadding(dp(12), 0, dp(8), 0);
+        copy.addView(text(subLabel, 15, BLACK, true));
+        if (inTrial) {
+            copy.addView(text(trialStatus, 12, GREEN, true), margin(-1, -2, 0, 2, 0, 0));
+            String daysText = trialDays + (trialDays == 1 ? " day free" : " days free");
+            if (showCountdown) {
+                String left = daysLeft + (daysLeft == 1 ? " day left" : " days left");
+                daysText = daysText + " \u00B7 " + left;
+            }
+            copy.addView(text(daysText, 12, accent, true), margin(-1, -2, 0, 3, 0, 0));
+        } else {
+            // Paid state: funnel the partner to subscribe.
+            copy.addView(text(paidStatus, 12, accent, true), margin(-1, -2, 0, 2, 0, 0));
+            copy.addView(text(money(subscriptionMonthlyAmount()) + "/month", 12, MUTED, false),
+                    margin(-1, -2, 0, 3, 0, 0));
+        }
+        headerRow.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
+
+        if (openPlanOnTap) {
+            TextView chevron = text("\u203A", 22, ROSE, true);
+            chevron.setPadding(dp(4), 0, 0, 0);
+            headerRow.addView(chevron, new LinearLayout.LayoutParams(-2, -2));
+        }
+
+        card.addView(headerRow, new LinearLayout.LayoutParams(-1, -2));
+
+        boolean showPay = !inTrial && showPayButton;
+        if (showPay) {
+            // Paid state: an explicit pay button that launches the Cashfree
+            // subscription payment flow.
+            TextView subscribe = roseButton(payBtnText + " \u00B7 " + money(subscriptionMonthlyAmount()));
+            subscribe.setPadding(dp(14), dp(11), dp(14), dp(11));
+            subscribe.setOnClickListener(view -> startCashfreeSubscriptionPayment(subscribe));
+            // Height is a plain dp value here; margin() runs resolve()/dp() on it.
+            card.addView(subscribe, margin(-1, 44, 0, 12, 0, 0));
+            if (openPlanOnTap) {
+                headerRow.setOnClickListener(view -> showPartnerPlanScreen());
+                addPressAnimation(headerRow);
+            }
+        } else if (openPlanOnTap) {
+            card.setOnClickListener(view -> showPartnerPlanScreen());
+            addPressAnimation(card);
+        }
+        return card;
+    }
+
+    // Returns the given remote text if non-empty, otherwise the fallback.
+    private String scText(String value, String fallback) {
+        return value != null && !value.trim().isEmpty() ? value : fallback;
+    }
+
+    // Parses a remote "#rrggbb" colour, returning the fallback on any problem.
+    private int safeParseColor(String hex, int fallback) {
+        if (hex == null || hex.trim().isEmpty()) return fallback;
+        try {
+            return Color.parseColor(hex.trim());
+        } catch (Exception ignored) {
+            return fallback;
+        }
+    }
+
+    // Dashboard banner that explains the monetization state at a glance and,
+    // for expired subscription partners, explains why bookings stopped and
+    // funnels them to pay. Returns null when no banner is needed.
+    private View subscriptionGateBanner() {
+        if (partnerBillingStatus == null) {
+            if (!partnerBillingLoading) loadPartnerBillingStatus();
+            return null;
+        }
+        String model = partnerBillingStatus.optString("billingModel",
+                partnerBillingStatus.optString("kind", "subscription"));
+        boolean active = partnerBillingStatus.optBoolean("active", false);
+        boolean withinTrial = partnerBillingStatus.optBoolean("withinTrial", false);
+        int trialDaysLeft = partnerBillingStatus.optInt("trialDaysRemaining", 0);
+        int freeTrialDays = partnerBillingStatus.optInt("freeTrialDays", 15);
+
+        // Commission (cleaning) partners are never gated. Surface the plan at
+        // the top of home at all times: a green free-period note during the
+        // trial, and a steady commission note afterwards.
+        if ("commission".equals(model)) {
+            int percent = partnerBillingStatus.optInt("cleaningCommissionPercent",
+                    (int) Math.round(partnerBillingStatus.optDouble("cleaningCommissionRate", 0.25) * 100));
+            LinearLayout note = vertical();
+            note.setPadding(dp(16), dp(14), dp(16), dp(14));
+            if (withinTrial) {
+                note.setBackground(stroke(Color.rgb(240, 251, 244), Color.rgb(190, 227, 203), dp(16)));
+                note.addView(text("Free trial · " + trialDaysLeft + (trialDaysLeft == 1 ? " day left" : " days left"), 13, GREEN, true));
+                note.addView(text("Your " + freeTrialDays + "-day free period is running. Enjoy 0% platform fee for now — after the trial a " + percent + "% fee applies per completed job. No subscription needed.", 12, MUTED, false), margin(-1, -2, 0, 4, 0, 0));
+            } else {
+                note.setBackground(stroke(Color.rgb(248, 250, 252), Color.rgb(216, 223, 232), dp(16)));
+                note.addView(text("Commission plan active", 13, GREEN, true));
+                note.addView(text("No monthly subscription. The platform fee is " + percent + "% per completed job and you always keep receiving bookings.", 12, MUTED, false), margin(-1, -2, 0, 4, 0, 0));
+            }
+            return note;
+        }
+
+        // Subscription partners.
+        double subscriptionAmount = partnerBillingStatus.optDouble("subscriptionAmount",
+                partnerBillingStatus.optDouble("amount", 299));
+        if (withinTrial) {
+            LinearLayout note = vertical();
+            note.setPadding(dp(16), dp(14), dp(16), dp(14));
+            note.setBackground(stroke(Color.rgb(240, 251, 244), Color.rgb(190, 227, 203), dp(16)));
+            note.addView(text("Free trial · " + trialDaysLeft + (trialDaysLeft == 1 ? " day left" : " days left"), 13, GREEN, true));
+            note.addView(text("You are getting bookings free during your " + freeTrialDays + "-day trial. After it ends, a " + money(subscriptionAmount) + "/month subscription keeps your bookings active.", 12, MUTED, false), margin(-1, -2, 0, 4, 0, 0));
+            return note;
+        }
+        if (active) {
+            // Keep the plan visible at the top with a calm "active" status
+            // instead of hiding it entirely.
+            String expiresLabel = formatBillingDate(partnerBillingStatus.optString("subscriptionExpiresAt", ""));
+            LinearLayout note = vertical();
+            note.setPadding(dp(16), dp(14), dp(16), dp(14));
+            note.setBackground(stroke(Color.rgb(240, 251, 244), Color.rgb(190, 227, 203), dp(16)));
+            note.addView(text(TextUtils.isEmpty(expiresLabel) ? "Subscription active" : "Subscription active until " + expiresLabel, 13, GREEN, true));
+            note.addView(text(money(subscriptionAmount) + "/month keeps your bookings flowing.", 12, MUTED, false), margin(-1, -2, 0, 4, 0, 0));
+            return note;
+        }
+
+        // Expired subscription — this is the important gate banner.
+        LinearLayout banner = vertical();
+        banner.setPadding(dp(16), dp(16), dp(16), dp(16));
+        banner.setBackground(stroke(ROSE_SOFT, Color.rgb(240, 180, 196), dp(16)));
+        banner.addView(text("You're not receiving new bookings", 14, ROSE_DARK, true));
+        banner.addView(text("Your subscription has expired. Pay " + money(subscriptionAmount) + " to reactivate it for the next month and start getting booking requests again.", 12, MUTED, false), margin(-1, -2, 0, 5, 0, 0));
+        TextView pay = roseButton("Pay " + money(subscriptionAmount) + " with Cashfree");
+        pay.setOnClickListener(view -> startCashfreeSubscriptionPayment(pay));
+        banner.addView(pay, margin(-1, dp(48), 0, 12, 0, 0));
+        return banner;
+    }
+
     private View partnerBillingCard() {
         LinearLayout card = vertical();
         card.setPadding(dp(18), dp(16), dp(18), dp(16));
@@ -8078,38 +9327,97 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
             card.addView(text(partnerBillingLoading ? "Loading billing status..." : "Billing status unavailable", 12, MUTED, false), margin(-1, -2, 0, 6, 0, 0));
             return card;
         }
-        String kind = partnerBillingStatus.optString("kind", "subscription");
-        double amount = partnerBillingStatus.optDouble("amount", 0);
+
+        // New monetization fields from GET /partners/billing/status.
+        String model = partnerBillingStatus.optString("billingModel",
+                partnerBillingStatus.optString("kind", "subscription"));
         boolean active = partnerBillingStatus.optBoolean("active", false);
-        String title = "commission".equals(kind) ? "Order commission" : "Monthly subscription";
-        String detail;
-        if ("commission".equals(kind)) {
-            int orderCount = partnerBillingStatus.optInt("commissionOrderCount", 0);
-            int days = partnerBillingStatus.optInt("commissionDaysRemaining", 0);
-            boolean overdue = partnerBillingStatus.optBoolean("commissionOverdue", false);
-            if (amount <= 0) {
-                detail = "No commission due right now";
-            } else if (overdue) {
-                detail = "OVERDUE · Pay now · " + orderCount + (orderCount == 1 ? " cash order" : " cash orders");
-            } else {
-                detail = "Pay within " + days + (days == 1 ? " day" : " days") + " · " + orderCount + (orderCount == 1 ? " order" : " orders");
-            }
+        boolean withinTrial = partnerBillingStatus.optBoolean("withinTrial", false);
+        int trialDaysLeft = partnerBillingStatus.optInt("trialDaysRemaining", 0);
+        double amount = partnerBillingStatus.optDouble("amount",
+                partnerBillingStatus.optDouble("subscriptionAmount", 0));
+
+        if ("commission".equals(model)) {
+            buildCleaningBillingCard(card, withinTrial, trialDaysLeft);
         } else {
-            detail = active ? "Subscription active" : "Activate your partner subscription for 30 days";
-        }
-        card.addView(text(title, 14, BLACK, true), margin(-1, -2, 0, 10, 0, 2));
-        card.addView(text(detail, 12, MUTED, false));
-        if ("commission".equals(kind) && amount > 0) {
-            double gross = partnerBillingStatus.optDouble("commissionGrossAmount", 0);
-            double percent = partnerBillingStatus.optDouble("commissionPercent", 0);
-            card.addView(text("Commission: " + percent + "% of ₹" + (long) gross, 11, MUTED, false), margin(-1, -2, 0, 5, 0, 0));
-        }
-        if (amount > 0 && (!active || "commission".equals(kind))) {
-            TextView pay = roseButton("Pay ₹" + (amount == Math.rint(amount) ? String.valueOf((long) amount) : String.format(Locale.ENGLISH, "%.2f", amount)));
-            pay.setOnClickListener(view -> startPartnerBillingPayment(pay));
-            card.addView(pay, margin(-1, dp(48), 0, 14, 0, 0));
+            buildSubscriptionBillingCard(card, active, withinTrial, trialDaysLeft, amount);
         }
         return card;
+    }
+
+    // Cleaning partners: 25% commission model, free for the first launch days.
+    private void buildCleaningBillingCard(LinearLayout card, boolean withinTrial, int trialDaysLeft) {
+        int percent = partnerBillingStatus.optInt("cleaningCommissionPercent",
+                (int) Math.round(partnerBillingStatus.optDouble("cleaningCommissionRate", 0.25) * 100));
+        card.addView(text("Commission plan", 14, BLACK, true), margin(-1, -2, 0, 10, 0, 2));
+        if (withinTrial) {
+            card.addView(text("Free launch period · " + trialDaysLeft + (trialDaysLeft == 1 ? " day left" : " days left"), 12, GREEN, true), margin(-1, -2, 0, 2, 0, 2));
+            card.addView(text("You keep 100% of your earnings during the free period. After it ends, the platform fee is " + percent + "% per completed job. No monthly subscription.", 12, MUTED, false));
+        } else {
+            card.addView(text("Platform fee: " + percent + "% per completed job. No monthly subscription — you only pay a commission on jobs you complete.", 12, MUTED, false));
+        }
+
+        JSONObject summary = partnerBillingStatus.optJSONObject("commissionSummary");
+        if (summary != null) {
+            long jobs = summary.optLong("jobs", 0);
+            double gross = summary.optDouble("grossAmount", 0);
+            double commission = summary.optDouble("commissionAmount", 0);
+            double net = summary.optDouble("netPayable", 0);
+            LinearLayout box = vertical();
+            box.setPadding(dp(12), dp(10), dp(12), dp(10));
+            box.setBackground(stroke(Color.rgb(255, 249, 250), Color.rgb(240, 222, 227), dp(12)));
+            box.addView(text("Earnings summary", 12, BLACK, true));
+            box.addView(text(jobs + (jobs == 1 ? " completed job" : " completed jobs"), 11, MUTED, false), margin(-1, -2, 0, 4, 0, 0));
+            box.addView(text("Gross: " + money(gross) + "  ·  Platform fee: " + money(commission), 11, MUTED, false), margin(-1, -2, 0, 2, 0, 0));
+            box.addView(text("Your net: " + money(net), 12, GREEN, true), margin(-1, -2, 0, 2, 0, 0));
+            card.addView(box, margin(-1, -2, 0, 12, 0, 0));
+        }
+    }
+
+    // Subscription partners: flat monthly fee, trial-aware with a Cashfree pay
+    // button when expired. Uses the NEW Cashfree checkout, not Razorpay.
+    private void buildSubscriptionBillingCard(LinearLayout card, boolean active, boolean withinTrial, int trialDaysLeft, double amount) {
+        double subscriptionAmount = partnerBillingStatus.optDouble("subscriptionAmount", amount > 0 ? amount : 299);
+        String expiresLabel = formatBillingDate(partnerBillingStatus.optString("subscriptionExpiresAt", ""));
+        card.addView(text("Monthly subscription", 14, BLACK, true), margin(-1, -2, 0, 10, 0, 2));
+
+        if (withinTrial) {
+            card.addView(text("Free launch period · " + trialDaysLeft + (trialDaysLeft == 1 ? " day left" : " days left"), 12, GREEN, true), margin(-1, -2, 0, 2, 0, 2));
+            card.addView(text("You are receiving bookings free of charge. After the free period, keep your subscription active for " + money(subscriptionAmount) + "/month to continue receiving booking requests.", 12, MUTED, false));
+        } else if (active) {
+            card.addView(text(TextUtils.isEmpty(expiresLabel) ? "Subscription active" : "Subscription active until " + expiresLabel, 12, GREEN, true), margin(-1, -2, 0, 2, 0, 2));
+            card.addView(text(money(subscriptionAmount) + " per month keeps your bookings flowing.", 12, MUTED, false));
+        } else {
+            card.addView(text("Subscription expired", 12, ROSE_DARK, true), margin(-1, -2, 0, 2, 0, 2));
+            card.addView(text("You are not receiving new bookings. Pay " + money(subscriptionAmount) + " to reactivate your subscription for the next month and start getting booking requests again.", 12, MUTED, false));
+        }
+
+        // Pay button appears whenever a subscription payment is due (expired).
+        if (!active && !withinTrial) {
+            TextView pay = roseButton("Pay " + money(subscriptionAmount) + " with Cashfree");
+            pay.setOnClickListener(view -> startCashfreeSubscriptionPayment(pay));
+            card.addView(pay, margin(-1, dp(48), 0, 14, 0, 0));
+        }
+    }
+
+    private String money(double value) {
+        if (value == Math.rint(value)) return "₹" + (long) value;
+        return "₹" + String.format(Locale.ENGLISH, "%.2f", value);
+    }
+
+    // Formats an ISO date (e.g. subscriptionExpiresAt) as "12 Nov 2026" in IST.
+    private String formatBillingDate(String iso) {
+        if (TextUtils.isEmpty(iso)) return "";
+        try {
+            java.text.SimpleDateFormat parser = new java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.ENGLISH);
+            parser.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
+            java.util.Date date = parser.parse(iso.length() >= 19 ? iso.substring(0, 19) : iso);
+            java.text.SimpleDateFormat out = new java.text.SimpleDateFormat("d MMM yyyy", Locale.ENGLISH);
+            out.setTimeZone(java.util.TimeZone.getTimeZone("Asia/Kolkata"));
+            return date == null ? "" : out.format(date);
+        } catch (Exception error) {
+            return "";
+        }
     }
 
     private void loadPartnerBillingStatus() {
@@ -8123,6 +9431,62 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
             @Override public void onError(String message) {
                 partnerBillingLoading = false;
                 if ("earnings".equals(activeTab)) Toast.makeText(MainActivity.this, "Billing status could not be loaded", Toast.LENGTH_SHORT).show();
+            }
+        });
+    }
+
+    // ── NEW: Cashfree subscription payment. Fully separate from the Razorpay
+    //        startPartnerBillingPayment()/onPaymentSuccess() flow below, which
+    //        is left unchanged. ──────────────────────────────────────────────
+    private void startCashfreeSubscriptionPayment(TextView button) {
+        button.setEnabled(false);
+        button.setText("Preparing secure payment...");
+        backendClient.createCashfreeSubscriptionOrder(new BackendClient.JsonCallback() {
+            @Override public void onSuccess(JSONObject object) {
+                button.setEnabled(true);
+                button.setText("Pay with Cashfree");
+                JSONObject order = object.optJSONObject("order");
+                String sessionId = order == null ? "" : order.optString("paymentSessionId", "");
+                String orderId = order == null ? "" : order.optString("orderId", "");
+                String env = object.optString("env", "SANDBOX");
+                if (order == null || TextUtils.isEmpty(sessionId) || TextUtils.isEmpty(orderId)) {
+                    Toast.makeText(MainActivity.this, "Invalid payment response", Toast.LENGTH_LONG).show();
+                    return;
+                }
+                pendingCashfreeOrderId = orderId;
+                try {
+                    Intent intent = new Intent(MainActivity.this, CashfreeCheckoutActivity.class);
+                    intent.putExtra(CashfreeCheckoutActivity.EXTRA_PAYMENT_SESSION_ID, sessionId);
+                    intent.putExtra(CashfreeCheckoutActivity.EXTRA_ENV, env);
+                    intent.putExtra(CashfreeCheckoutActivity.EXTRA_ORDER_ID, orderId);
+                    startActivityForResult(intent, REQ_CASHFREE_CHECKOUT);
+                } catch (Exception error) {
+                    pendingCashfreeOrderId = "";
+                    Toast.makeText(MainActivity.this, "Unable to open payment checkout", Toast.LENGTH_LONG).show();
+                }
+            }
+            @Override public void onError(String message) {
+                button.setEnabled(true);
+                button.setText("Try payment again");
+                Toast.makeText(MainActivity.this, safeUserError(message), Toast.LENGTH_LONG).show();
+            }
+        });
+    }
+
+    private void verifyCashfreeSubscription(String orderId) {
+        if (TextUtils.isEmpty(orderId)) return;
+        backendClient.verifyCashfreeSubscription(orderId, new BackendClient.JsonCallback() {
+            @Override public void onSuccess(JSONObject object) {
+                JSONObject billing = object.optJSONObject("billing");
+                if (billing != null) partnerBillingStatus = billing;
+                Toast.makeText(MainActivity.this, "Subscription activated. You will keep receiving bookings.", Toast.LENGTH_LONG).show();
+                if ("earnings".equals(activeTab)) showEarnings();
+                else if ("home".equals(activeTab)) showDashboard();
+            }
+            @Override public void onError(String message) {
+                // Payment may still be settling via webhook; refresh status.
+                Toast.makeText(MainActivity.this, "Payment is being confirmed. This can take a moment.", Toast.LENGTH_LONG).show();
+                loadPartnerBillingStatus();
             }
         });
     }
@@ -8191,6 +9555,272 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         Toast.makeText(this, "Payment was not completed. You can try again.", Toast.LENGTH_LONG).show();
     }
 
+    // ─── Referral screen ──────────────────────────────────────────────────────
+
+    private void showReferralTool() {
+        enterScreen("referral");
+        activeTab = "profile";
+        updateNav();
+        clearContentForScreen("referral");
+        content.addView(profileScreenTopBar("Refer & Earn", "Invite partners and track their progress", 0, null), margin(-1, -2, 0, 0, 0, 18));
+        content.addView(referralCodeCard(), margin(-1, -2, 0, 0, 0, 14));
+        LinearLayout listHolder = vertical();
+        content.addView(listHolder, margin(-1, -2, 0, 0, 0, 14));
+        if (referralData == null) {
+            listHolder.addView(referralLoadingState());
+        } else {
+            renderReferralList(listHolder);
+        }
+        if (referralData == null && !referralLoading) loadReferralData(listHolder);
+        resetMainScroll();
+    }
+
+    private View referralCodeCard() {
+        LinearLayout card = vertical();
+        card.setPadding(dp(18), dp(18), dp(18), dp(18));
+        card.setBackground(gradient(Color.rgb(197, 31, 101), ROSE, dp(22)));
+        card.setElevation(dp(10));
+
+        LinearLayout header = horizontal();
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView giftIcon = new ImageView(this);
+        giftIcon.setImageResource(R.drawable.ic_partner_earn_gift);
+        giftIcon.setColorFilter(Color.WHITE);
+        header.addView(giftIcon, new LinearLayout.LayoutParams(dp(28), dp(28)));
+        TextView heading = text("Your Referral Code", 16, Color.WHITE, true);
+        heading.setPadding(dp(10), 0, 0, 0);
+        header.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
+        card.addView(header, margin(-1, -2, 0, 0, 0, 14));
+
+        String code = prefs != null ? prefs.getString(KEY_PUBLIC_ID, "") : "";
+        LinearLayout codeRow = horizontal();
+        codeRow.setGravity(Gravity.CENTER_VERTICAL);
+        codeRow.setPadding(dp(16), dp(14), dp(12), dp(14));
+        codeRow.setBackground(round(Color.argb(55, 255, 255, 255), dp(14)));
+
+        TextView codeText = text(TextUtils.isEmpty(code) ? "Loading..." : code, 20, Color.WHITE, true);
+        codeText.setLetterSpacing(0.08f);
+        codeRow.addView(codeText, new LinearLayout.LayoutParams(0, -2, 1));
+
+        TextView shareBtn = text("Share", 12, ROSE, true);
+        shareBtn.setGravity(Gravity.CENTER);
+        shareBtn.setBackground(round(Color.WHITE, dp(12)));
+        shareBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
+        shareBtn.setOnClickListener(view -> shareReferralCode(code));
+        addPressAnimation(shareBtn);
+        codeRow.addView(shareBtn, new LinearLayout.LayoutParams(-2, dp(38)));
+        card.addView(codeRow, margin(-1, -2, 0, 0, 0, 12));
+
+        TextView hint = text("Share this code with other service partners. You earn a reward once they complete 3 jobs.", 12, Color.argb(220, 255, 255, 255), false);
+        hint.setLineSpacing(dp(2), 1f);
+        card.addView(hint);
+        return card;
+    }
+
+    private void shareReferralCode(String code) {
+        if (TextUtils.isEmpty(code)) {
+            Toast.makeText(this, "Referral code is not available yet", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String message = "Join ApnaServo as a partner and start earning! Use my referral code " + code
+                + " when you register. Download: https://apnaservo.com/partner";
+        Intent share = new Intent(Intent.ACTION_SEND);
+        share.setType("text/plain");
+        share.putExtra(Intent.EXTRA_TEXT, message);
+        startActivity(Intent.createChooser(share, "Share referral code"));
+    }
+
+    private void loadReferralData(LinearLayout listHolder) {
+        referralLoading = true;
+        backendClient.fetchReferrals(new BackendClient.JsonCallback() {
+            @Override
+            public void onSuccess(JSONObject object) {
+                referralLoading = false;
+                referralData = object;
+                if ("referral".equals(currentNavState != null ? currentNavState.screen : "")) {
+                    listHolder.removeAllViews();
+                    renderReferralList(listHolder);
+                }
+            }
+            @Override
+            public void onError(String message) {
+                referralLoading = false;
+                listHolder.removeAllViews();
+                listHolder.addView(referralEmptyState("Could not load referrals", "Check your network and try again."));
+            }
+        });
+    }
+
+    private void renderReferralList(LinearLayout container) {
+        if (referralData == null) return;
+
+        JSONObject summary = referralData.optJSONObject("summary");
+        JSONArray items = referralData.optJSONArray("referrals");
+
+        // Summary card
+        container.addView(referralSummaryCard(summary), margin(-1, -2, 0, 0, 0, 14));
+
+        // List header
+        TextView listHeading = text("Your Referrals", 15, BLACK, true);
+        container.addView(listHeading, margin(-1, -2, 0, 0, 0, 10));
+
+        if (items == null || items.length() == 0) {
+            container.addView(referralEmptyState("No referrals yet", "Share your code with other service partners to get started."));
+            return;
+        }
+
+        LinearLayout listCard = vertical();
+        listCard.setPadding(dp(18), dp(8), dp(18), dp(8));
+        listCard.setBackground(stroke(Color.WHITE, Color.rgb(248, 224, 230), dp(22)));
+        listCard.setElevation(dp(7));
+
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject item = items.optJSONObject(i);
+            if (item == null) continue;
+            if (i > 0) listCard.addView(profileDivider(), margin(-1, 1, 58, 4, 0, 4));
+            listCard.addView(referralRow(item));
+        }
+        container.addView(listCard);
+    }
+
+    private View referralSummaryCard(JSONObject summary) {
+        int total   = summary != null ? summary.optInt("total", 0) : 0;
+        int pending = summary != null ? summary.optInt("pending", 0) : 0;
+        int inProg  = summary != null ? summary.optInt("inProgress", 0) : 0;
+        int eligible = summary != null ? summary.optInt("eligible", 0) : 0;
+
+        LinearLayout card = horizontal();
+        card.setPadding(dp(14), dp(16), dp(14), dp(16));
+        card.setBackground(stroke(Color.WHITE, Color.rgb(248, 224, 230), dp(22)));
+        card.setElevation(dp(7));
+        card.setGravity(Gravity.CENTER_VERTICAL);
+
+        card.addView(referralStat(String.valueOf(total), "Total"), new LinearLayout.LayoutParams(0, -2, 1));
+        card.addView(referralStatDivider(), new LinearLayout.LayoutParams(dp(1), dp(42)));
+        card.addView(referralStat(String.valueOf(pending), "Pending"), new LinearLayout.LayoutParams(0, -2, 1));
+        card.addView(referralStatDivider(), new LinearLayout.LayoutParams(dp(1), dp(42)));
+        card.addView(referralStat(String.valueOf(inProg), "In Progress"), new LinearLayout.LayoutParams(0, -2, 1));
+        card.addView(referralStatDivider(), new LinearLayout.LayoutParams(dp(1), dp(42)));
+        card.addView(referralStat(String.valueOf(eligible), "Eligible"), new LinearLayout.LayoutParams(0, -2, 1));
+        return card;
+    }
+
+    private LinearLayout referralStat(String value, String label) {
+        LinearLayout col = vertical();
+        col.setGravity(Gravity.CENTER);
+        TextView val = text(value, 22, ROSE, true);
+        val.setGravity(Gravity.CENTER);
+        col.addView(val);
+        TextView lbl = text(label, 11, MUTED, false);
+        lbl.setGravity(Gravity.CENTER);
+        col.addView(lbl, margin(-1, -2, 0, 3, 0, 0));
+        return col;
+    }
+
+    private View referralStatDivider() {
+        View v = new View(this);
+        v.setBackgroundColor(Color.rgb(240, 220, 226));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(dp(1), dp(42));
+        v.setLayoutParams(params);
+        return v;
+    }
+
+    private View referralRow(JSONObject item) {
+        String name   = item.optString("referredName", "Partner");
+        String status = item.optString("status", "pending");
+        int jobCount  = item.optInt("completedJobCount", 0);
+        int threshold = item.optInt("eligibilityThreshold", 3);
+
+        LinearLayout row = horizontal();
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(2), dp(14), dp(2), dp(14));
+
+        // Avatar-style initial badge
+        TextView initial = text(name.substring(0, 1).toUpperCase(), 18, ROSE, true);
+        initial.setGravity(Gravity.CENTER);
+        initial.setBackground(round(ROSE_SOFT, dp(26)));
+        row.addView(initial, new LinearLayout.LayoutParams(dp(52), dp(52)));
+
+        LinearLayout copy = vertical();
+        copy.setPadding(dp(14), 0, dp(8), 0);
+        copy.addView(text(name, 15, BLACK, true));
+        copy.addView(referralProgressLabel(status, jobCount, threshold), margin(-1, -2, 0, 5, 0, 0));
+        row.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
+
+        // Status chip on right
+        row.addView(referralStatusChip(status, jobCount, threshold));
+        return row;
+    }
+
+    private TextView referralProgressLabel(String status, int jobCount, int threshold) {
+        String label;
+        int color;
+        if ("eligible".equals(status)) {
+            label = "Completed " + threshold + "/" + threshold + " jobs";
+            color = GREEN;
+        } else if ("in_progress".equals(status)) {
+            label = jobCount + "/" + threshold + " jobs completed";
+            color = Color.rgb(200, 110, 20);
+        } else {
+            label = "Registered · awaiting first job";
+            color = MUTED;
+        }
+        return text(label, 12, color, false);
+    }
+
+    private TextView referralStatusChip(String status, int jobCount, int threshold) {
+        String label;
+        int textColor;
+        int bgColor;
+        if ("eligible".equals(status)) {
+            label = "Eligible";
+            textColor = GREEN;
+            bgColor = Color.rgb(226, 249, 234);
+        } else if ("in_progress".equals(status)) {
+            label = jobCount + "/" + threshold;
+            textColor = Color.rgb(180, 90, 10);
+            bgColor = Color.rgb(255, 242, 224);
+        } else {
+            label = "Pending";
+            textColor = Color.rgb(100, 100, 112);
+            bgColor = Color.rgb(242, 242, 246);
+        }
+        TextView chip = text(label, 11, textColor, true);
+        chip.setGravity(Gravity.CENTER);
+        chip.setPadding(dp(10), dp(5), dp(10), dp(5));
+        chip.setBackground(round(bgColor, dp(12)));
+        return chip;
+    }
+
+    private View referralLoadingState() {
+        LinearLayout card = vertical();
+        card.setPadding(dp(18), dp(20), dp(18), dp(20));
+        card.setBackground(stroke(Color.WHITE, Color.rgb(248, 224, 230), dp(22)));
+        card.setElevation(dp(7));
+        TextView msg = text("Loading referrals...", 13, MUTED, false);
+        msg.setGravity(Gravity.CENTER);
+        card.addView(msg);
+        return card;
+    }
+
+    private View referralEmptyState(String title, String subtitle) {
+        LinearLayout card = vertical();
+        card.setPadding(dp(24), dp(28), dp(24), dp(28));
+        card.setBackground(stroke(Color.WHITE, Color.rgb(248, 224, 230), dp(22)));
+        card.setElevation(dp(7));
+        card.setGravity(Gravity.CENTER);
+        TextView t = text(title, 15, BLACK, true);
+        t.setGravity(Gravity.CENTER);
+        card.addView(t);
+        TextView s = text(subtitle, 12, MUTED, false);
+        s.setGravity(Gravity.CENTER);
+        s.setLineSpacing(dp(2), 1f);
+        card.addView(s, margin(-1, -2, 0, 8, 0, 0));
+        return card;
+    }
+
+    // ─── End referral screen ──────────────────────────────────────────────────
+
     private void showProfile() {
         if (!requireFeature("partner_profile", "Partner Profile")) return;
         if (isStaffSession()) {
@@ -8222,8 +9852,10 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         }
         boolean directory = "laundry_partners".equals(screenKey);
         if (bottomNavigation != null) bottomNavigation.setVisibility(directory ? View.GONE : View.VISIBLE);
-        if (mainScroll != null) mainScroll.setPadding(0, 0, 0, directory ? dp(12) : dp(76));
-        content.setPadding(dp(16), directory ? dp(18) : dp(20), dp(16), directory ? dp(24) : dp(8));
+        // Clear the pinned bottom nav (64dp bar + 8dp margin + shadow) so the
+        // last items on any screen stay fully visible above it.
+        if (mainScroll != null) mainScroll.setPadding(0, 0, 0, directory ? dp(12) : dp(84));
+        content.setPadding(dp(16), directory ? dp(18) : dp(20), dp(16), directory ? dp(24) : dp(12));
         removeServiceStatusActionDock();
         removeServiceStatusSnackbar();
         boolean animate = shouldAnimateScreen(screenKey);
@@ -8285,7 +9917,7 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
 
     private void setDefaultScrollPadding() {
         if (mainScroll != null) {
-            mainScroll.setPadding(0, 0, 0, dp(76));
+            mainScroll.setPadding(0, 0, 0, dp(84));
         }
     }
 
@@ -9272,25 +10904,44 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
             return "RO Service";
         }
         if (service.contains("ac")) {
-            return "AC Repair & Service";
+            String acType = customerSelectedDetail(booking);
+            return TextUtils.isEmpty(acType) ? "AC Repair & Service" : acType;
         }
         if (service.contains("clean")) {
-            String selectedType = booking.issue == null ? "" : booking.issue.trim();
-            if (selectedType.toLowerCase(Locale.ROOT).contains("cleaning")
-                    && !selectedType.toLowerCase(Locale.ROOT).startsWith("customer requested")) {
-                return selectedType;
-            }
-            return "Cleaning Service";
+            // Show exactly what the customer picked, e.g. "Bathroom Cleaning",
+            // "Sofa Cleaning", "Full Home Deep Cleaning". Falls back to a generic
+            // label only when the customer left it unspecified.
+            String cleaningType = customerSelectedDetail(booking);
+            return TextUtils.isEmpty(cleaningType) ? "Cleaning Service" : cleaningType;
         }
         if (service.contains("appliance")) {
-            String selectedType = booking.issue == null ? "" : booking.issue.trim();
-            if (!TextUtils.isEmpty(selectedType)
-                    && !selectedType.toLowerCase(Locale.ROOT).startsWith("customer requested")) {
-                return selectedType.replaceFirst("(?i)^service request\\s*-\\s*", "");
-            }
-            return "Appliance Service";
+            String applianceType = customerSelectedDetail(booking);
+            return TextUtils.isEmpty(applianceType) ? "Appliance Service" : applianceType;
         }
-        return booking.service;
+        String otherDetail = customerSelectedDetail(booking);
+        return TextUtils.isEmpty(otherDetail) ? booking.service : otherDetail;
+    }
+
+    /**
+     * Pulls the specific thing the customer selected out of {@code booking.issue}.
+     * The customer app sends the chosen sub-type inside the issue text, usually
+     * prefixed with "Service request - " (e.g. "Service request - Bathroom
+     * Cleaning"). This strips that prefix and ignores the generic placeholder
+     * the backend writes when nothing specific was chosen
+     * ("Customer requested ... inspection"). Returns "" when there is no useful
+     * detail.
+     */
+    private String customerSelectedDetail(PartnerBooking booking) {
+        String issue = booking == null || booking.issue == null ? "" : booking.issue.trim();
+        if (TextUtils.isEmpty(issue)) return "";
+        String lower = issue.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("customer requested") || "service request".equals(lower)) {
+            return "";
+        }
+        // Strip the "Service request - " / "Service request-" prefix the customer
+        // app prepends for non-appliance services.
+        String cleaned = issue.replaceFirst("(?i)^service request\\s*-\\s*", "").trim();
+        return cleaned;
     }
 
     private String bookingDate(PartnerBooking booking) {
@@ -9359,9 +11010,11 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
     }
 
     private void showSideMenu() {
-        // The header menu is intentionally disabled. Primary navigation remains
-        // available in the bottom bar without opening a second side surface.
-        return;
+        if (appRoot != null) {
+            showSlidingSideMenu();
+        } else {
+            showSideMenuLegacy();
+        }
     }
 
     private void showSideMenuLegacy() {
@@ -9438,13 +11091,12 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         drawerScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
         drawerScroll.setVerticalScrollBarEnabled(false);
         LinearLayout drawerContent = vertical();
-        drawerContent.setPadding(dp(24), dp(34), dp(24), dp(118));
-        drawerContent.addView(sideDrawerTitle(), margin(-1, -2, 0, 0, 0, 18));
-        drawerContent.addView(drawerSectionLabel("MAIN MENU"), margin(-1, -2, 0, 4, 0, 10));
+        drawerContent.setBackgroundColor(Color.rgb(250, 248, 250));
+        drawerContent.setPadding(dp(20), dp(30), dp(20), dp(40));
+        drawerContent.addView(sideDrawerTitle(), margin(-1, -2, 0, 0, 0, 16));
         drawerContent.addView(slidingSideDrawerMenu(), new LinearLayout.LayoutParams(-1, -2));
-        drawerContent.addView(drawerSectionLabel("QUICK ACTIONS"), margin(-1, -2, 0, 16, 0, 10));
-        drawerContent.addView(sideDrawerQuickActions(), margin(-1, -2, 0, 0, 0, 16));
-        drawerContent.addView(sideDrawerTrustBanner(), margin(-1, -2, 0, 2, 0, 0));
+        drawerContent.addView(drawerLogoutButton(), margin(-1, -2, 0, 18, 0, 0));
+        drawerContent.addView(drawerVersionLabel(), margin(-1, -2, 0, 16, 0, 0));
         drawerScroll.addView(drawerContent, new ScrollView.LayoutParams(-1, -2));
         panel.addView(drawerScroll, new FrameLayout.LayoutParams(-1, -1));
 
@@ -9494,78 +11146,95 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
             return staffSideDrawerTitle();
         }
         LinearLayout block = vertical();
-        FrameLayout hero = new FrameLayout(this);
-        hero.setMinimumHeight(dp(156));
+
+        // Clean gradient hero card: avatar + name + online status on the left,
+        // a close button pinned top-right. No fragile overlap maths.
+        FrameLayout heroWrap = new FrameLayout(this);
+        LinearLayout hero = horizontal();
+        hero.setGravity(Gravity.CENTER_VERTICAL);
+        hero.setPadding(dp(16), dp(16), dp(16), dp(16));
+        hero.setBackground(gradient(Color.rgb(197, 31, 101), ROSE, dp(20)));
+        hero.setElevation(dp(6));
+
+        ImageView avatar = profilePhotoView(60);
+        avatar.setBackground(stroke(Color.WHITE, Color.argb(90, 255, 255, 255), dp(30)));
+        hero.addView(avatar, new LinearLayout.LayoutParams(dp(60), dp(60)));
 
         LinearLayout copy = vertical();
-        copy.addView(text("Welcome back,", 16, MUTED, false));
-        LinearLayout nameRow = horizontal();
-        nameRow.setGravity(Gravity.CENTER_VERTICAL);
-        TextView name = text(TextUtils.isEmpty(partnerName()) ? "Partner" : partnerName(), 26, BLACK, true);
+        copy.setPadding(dp(14), 0, dp(44), 0);
+        copy.addView(text("Welcome back,", 12, Color.argb(220, 255, 255, 255), false));
+        TextView name = text(TextUtils.isEmpty(partnerName()) ? "Partner" : partnerName(), 20, Color.WHITE, true);
         name.setMaxLines(1);
-        nameRow.addView(name, new LinearLayout.LayoutParams(-2, -2));
-        TextView verified = text("\u2713", 13, Color.WHITE, true);
-        verified.setGravity(Gravity.CENTER);
-        verified.setBackground(round(ROSE, dp(14)));
-        nameRow.addView(verified, margin(28, 28, 8, 0, 0, 0));
-        copy.addView(nameRow, margin(-1, -2, 0, 4, 0, 4));
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        copy.addView(name, margin(-1, -2, 0, 2, 0, 3));
         LinearLayout status = horizontal();
         status.setGravity(Gravity.CENTER_VERTICAL);
-        TextView dot = text("", 1, Color.WHITE, false);
-        dot.setBackground(round(Color.rgb(12, 201, 83), dp(7)));
-        status.addView(dot, new LinearLayout.LayoutParams(dp(14), dp(14)));
-        status.addView(text("  Online", 16, Color.rgb(9, 175, 75), true));
-        status.addView(text("  \u2022  Ready to serve", 15, BLACK, false));
-        copy.addView(status, margin(-1, -2, 0, 6, 0, 0));
-        FrameLayout.LayoutParams copyParams = new FrameLayout.LayoutParams(-1, -2, Gravity.LEFT | Gravity.TOP);
-        copyParams.setMargins(0, dp(42), dp(100), 0);
-        hero.addView(copy, copyParams);
-
-        hero.addView(drawerCloseButton(() -> closeSideDrawer(true)), new FrameLayout.LayoutParams(dp(54), dp(54), Gravity.RIGHT | Gravity.TOP));
-
-        ImageView avatar = profilePhotoView(78);
-        avatar.setBackground(stroke(Color.rgb(255, 246, 249), Color.rgb(249, 190, 209), dp(39)));
-        FrameLayout.LayoutParams avatarParams = new FrameLayout.LayoutParams(dp(78), dp(78), Gravity.RIGHT | Gravity.BOTTOM);
-        avatarParams.setMargins(0, 0, 0, dp(8));
-        hero.addView(avatar, avatarParams);
-        block.addView(hero);
-        block.addView(sideDrawerStatsCard(), margin(-1, 108, 0, 0, 0, 0));
+        status.setBaselineAligned(false);
+        View dot = new View(this);
+        dot.setBackground(round(Color.rgb(74, 240, 140), dp(5)));
+        LinearLayout.LayoutParams dotParams = new LinearLayout.LayoutParams(dp(9), dp(9));
+        dotParams.gravity = Gravity.CENTER_VERTICAL;
+        dotParams.rightMargin = dp(7);
+        status.addView(dot, dotParams);
+        // Keep the status on a single line so "Verified Partner" never wraps
+        // under the dot. It shrinks/ellipsizes instead of breaking the layout.
+        TextView statusText = text("Online \u00B7 Verified Partner", 12, Color.WHITE, true);
+        statusText.setSingleLine(true);
+        statusText.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams statusTextParams = new LinearLayout.LayoutParams(0, -2, 1);
+        statusTextParams.gravity = Gravity.CENTER_VERTICAL;
+        status.addView(statusText, statusTextParams);
+        copy.addView(status);
+        hero.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
+        heroWrap.addView(hero, new FrameLayout.LayoutParams(-1, -2));
+        FrameLayout.LayoutParams closeParams = new FrameLayout.LayoutParams(dp(38), dp(38), Gravity.RIGHT | Gravity.TOP);
+        closeParams.setMargins(0, dp(10), dp(10), 0);
+        heroWrap.addView(drawerCloseButton(() -> closeSideDrawer(true)), closeParams);
+        block.addView(heroWrap);
+        block.addView(sideDrawerStatsCard(), margin(-1, -2, 0, 12, 0, 0));
         return block;
     }
 
     private View staffSideDrawerTitle() {
         JSONObject staff = staffProfile();
         LinearLayout block = vertical();
-        FrameLayout hero = new FrameLayout(this);
-        hero.setMinimumHeight(dp(150));
+
+        FrameLayout heroWrap = new FrameLayout(this);
+        LinearLayout hero = horizontal();
+        hero.setGravity(Gravity.CENTER_VERTICAL);
+        hero.setPadding(dp(16), dp(16), dp(16), dp(16));
+        hero.setBackground(gradient(Color.rgb(197, 31, 101), ROSE, dp(20)));
+        hero.setElevation(dp(6));
+
+        View avatar = staffAvatar(staff, 60);
+        hero.addView(avatar, new LinearLayout.LayoutParams(dp(60), dp(60)));
+
         LinearLayout copy = vertical();
-        copy.addView(text("Welcome back,", 15, MUTED, false));
-        copy.addView(text(staff.optString("name", "Service Staff"), 24, BLACK, true), margin(-1, -2, 0, 4, 0, 3));
-        copy.addView(text(staff.optString("role", "Service Staff"), 14, ROSE, true));
-        copy.addView(text(prefs.getString(KEY_STAFF_SHOP_NAME, "ApnaServo Company"), 12, MUTED, false), margin(-1, -2, 0, 4, 0, 0));
-        FrameLayout.LayoutParams copyParams = new FrameLayout.LayoutParams(-1, -2, Gravity.LEFT | Gravity.TOP);
-        copyParams.setMargins(0, dp(34), dp(102), 0);
-        hero.addView(copy, copyParams);
-        hero.addView(drawerCloseButton(() -> closeSideDrawer(true)), new FrameLayout.LayoutParams(dp(54), dp(54), Gravity.RIGHT | Gravity.TOP));
-        View avatar = staffAvatar(staff, 72);
-        FrameLayout.LayoutParams avatarParams = new FrameLayout.LayoutParams(dp(72), dp(72), Gravity.RIGHT | Gravity.BOTTOM);
-        avatarParams.setMargins(0, 0, 0, dp(5));
-        hero.addView(avatar, avatarParams);
-        block.addView(hero);
-        block.addView(sideDrawerStatsCard(), margin(-1, 108, 0, 0, 0, 0));
+        copy.setPadding(dp(14), 0, dp(44), 0);
+        copy.addView(text("Welcome back,", 12, Color.argb(220, 255, 255, 255), false));
+        TextView name = text(staff.optString("name", "Service Staff"), 20, Color.WHITE, true);
+        name.setMaxLines(1);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        copy.addView(name, margin(-1, -2, 0, 2, 0, 2));
+        copy.addView(text(staff.optString("role", "Service Staff") + " · " + prefs.getString(KEY_STAFF_SHOP_NAME, "ApnaServo"), 12, Color.WHITE, true));
+        hero.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
+        heroWrap.addView(hero, new FrameLayout.LayoutParams(-1, -2));
+        FrameLayout.LayoutParams staffCloseParams = new FrameLayout.LayoutParams(dp(38), dp(38), Gravity.RIGHT | Gravity.TOP);
+        staffCloseParams.setMargins(0, dp(10), dp(10), 0);
+        heroWrap.addView(drawerCloseButton(() -> closeSideDrawer(true)), staffCloseParams);
+        block.addView(heroWrap);
+        block.addView(sideDrawerStatsCard(), margin(-1, -2, 0, 12, 0, 0));
         return block;
     }
 
     private View drawerCloseButton(Runnable action) {
         FrameLayout close = new FrameLayout(this);
         close.setContentDescription("Close menu");
-        close.setPadding(dp(15), dp(15), dp(15), dp(15));
-        close.setBackground(round(Color.WHITE, dp(27)));
-        close.setElevation(dp(7));
+        close.setBackground(round(Color.argb(56, 255, 255, 255), dp(19)));
         ImageView icon = new ImageView(this);
         icon.setImageResource(R.drawable.ic_partner_close);
-        icon.setColorFilter(ROSE);
-        close.addView(icon, new FrameLayout.LayoutParams(dp(21), dp(21), Gravity.CENTER));
+        icon.setColorFilter(Color.WHITE);
+        close.addView(icon, new FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER));
         close.setOnClickListener(view -> action.run());
         addPressAnimation(close);
         return close;
@@ -9574,10 +11243,10 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
     private View slidingSideDrawerMenu() {
         LinearLayout list = vertical();
         String[] items = isStaffSession()
-                ? new String[]{"Dashboard", "My Jobs", "Profile", "Support", "Settings", "Logout"}
-                : new String[]{"Dashboard", "My Bookings", "Earnings", "My Services", "Profile", "Documents", "Support", "Settings"};
-        for (String item : items) {
-            list.addView(slidingSideDrawerRow(item), margin(-1, 72, 0, 0, 0, 10));
+                ? new String[]{"Dashboard", "My Jobs", "Profile", "Support", "Settings"}
+                : new String[]{"Dashboard", "My Bookings", "Earnings", "My Plan", "My Services", "Profile", "Documents", "Refer & Earn", "Support", "Settings"};
+        for (int i = 0; i < items.length; i++) {
+            list.addView(slidingSideDrawerRow(items[i]), margin(-1, -2, 0, i == 0 ? 0 : 8, 0, 0));
         }
         return list;
     }
@@ -9585,18 +11254,19 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
     private View slidingSideDrawerRow(String label) {
         LinearLayout row = horizontal();
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(13), dp(10), dp(12), dp(10));
-        row.setBackground(round(Color.WHITE, dp(17)));
-        row.setElevation(dp(5));
-        row.addView(drawerIconBadge(label), new LinearLayout.LayoutParams(dp(52), dp(52)));
+        row.setPadding(dp(12), dp(11), dp(12), dp(11));
+        row.setBackground(round(Color.WHITE, dp(16)));
+        row.setElevation(dp(3));
+        row.addView(drawerIconBadge(label), new LinearLayout.LayoutParams(dp(44), dp(44)));
         LinearLayout copy = vertical();
-        copy.setPadding(dp(18), 0, 0, 0);
-        copy.addView(text(label, 17, BLACK, true));
-        copy.addView(text(drawerSubtitle(label), 13, MUTED, false), margin(-1, -2, 0, 2, 0, 0));
+        copy.setPadding(dp(14), 0, 0, 0);
+        copy.addView(text(label, 15, BLACK, true));
+        copy.addView(text(drawerSubtitle(label), 12, MUTED, false), margin(-1, -2, 0, 1, 0, 0));
         row.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
-        TextView arrow = text("\u203A", 32, Color.rgb(112, 112, 120), false);
-        arrow.setGravity(Gravity.CENTER);
-        row.addView(arrow, new LinearLayout.LayoutParams(dp(28), -1));
+        ImageView arrow = new ImageView(this);
+        arrow.setImageResource(R.drawable.ic_partner_chevron_right);
+        arrow.setColorFilter(Color.rgb(188, 183, 196));
+        row.addView(arrow, new LinearLayout.LayoutParams(dp(18), dp(18)));
         row.setOnClickListener(view -> {
             closeSideDrawer(true);
             refreshHandler.postDelayed(() -> handleMenuAction(label), 230);
@@ -9608,25 +11278,82 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
     private View drawerIconBadge(String label) {
         int iconRes;
         if (label.contains("Dashboard")) iconRes = R.drawable.ic_partner_nav_home;
-        else if (label.contains("Booking")) iconRes = R.drawable.ic_partner_nav_bookings;
+        else if (label.contains("Booking") || label.contains("Jobs")) iconRes = R.drawable.ic_partner_nav_bookings;
         else if (label.contains("Earning")) iconRes = R.drawable.ic_partner_nav_earnings;
+        else if (label.contains("Plan")) iconRes = R.drawable.ic_partner_stat_shield;
         else if (label.contains("Service")) iconRes = R.drawable.ic_partner_stat_briefcase;
         else if (label.contains("Profile")) iconRes = R.drawable.ic_partner_nav_profile;
         else if (label.contains("Document")) iconRes = R.drawable.ic_partner_doc_upload;
-        else if (label.contains("Support")) iconRes = R.drawable.ic_partner_service_wifi;
-        else iconRes = R.drawable.ic_partner_service_target;
-        return coloredIconBadge(iconRes, ROSE_SOFT, ROSE, 52, 13);
+        else if (label.contains("Refer")) iconRes = R.drawable.ic_partner_earn_gift;
+        else if (label.contains("Support")) iconRes = R.drawable.ic_partner_support_headset;
+        else if (label.contains("Setting")) iconRes = R.drawable.ic_partner_settings_sliders;
+        else iconRes = R.drawable.ic_partner_nav_profile;
+        return coloredIconBadge(iconRes, drawerIconTint(label, true), drawerIconTint(label, false), 48, 12);
+    }
+
+    // Clean logout action at the foot of the drawer (replaces the old
+    // quick-actions grid + trust banner clutter).
+    private View drawerLogoutButton() {
+        LinearLayout row = horizontal();
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(12), dp(13), dp(12), dp(13));
+        row.setBackground(stroke(Color.rgb(255, 245, 247), Color.rgb(246, 206, 216), dp(16)));
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(R.drawable.ic_partner_info_back);
+        icon.setColorFilter(ROSE_DARK);
+        FrameLayout badge = new FrameLayout(this);
+        badge.setBackground(round(Color.rgb(255, 234, 239), dp(12)));
+        badge.addView(icon, new FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER));
+        row.addView(badge, new LinearLayout.LayoutParams(dp(44), dp(44)));
+        LinearLayout copy = vertical();
+        copy.setPadding(dp(14), 0, 0, 0);
+        copy.addView(text("Logout", 15, ROSE_DARK, true));
+        copy.addView(text("Sign out of this account", 12, MUTED, false), margin(-1, -2, 0, 1, 0, 0));
+        row.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
+        row.setOnClickListener(view -> {
+            closeSideDrawer(true);
+            refreshHandler.postDelayed(this::logoutPartner, 230);
+        });
+        addPressAnimation(row);
+        return row;
+    }
+
+    private View drawerVersionLabel() {
+        TextView label = text("ApnaServo Partner", 12, Color.rgb(150, 144, 156), true);
+        label.setGravity(Gravity.CENTER);
+        return label;
     }
 
     private String drawerSubtitle(String label) {
         if (label.contains("Dashboard")) return "Overview & performance";
-        if (label.contains("Booking")) return "Manage your bookings";
+        if (label.contains("Booking") || label.contains("Jobs")) return "Manage your bookings";
         if (label.contains("Earning")) return "Track income & payments";
+        if (label.contains("Plan")) return "Subscription & free trial";
         if (label.contains("Service")) return "Manage your services";
         if (label.contains("Profile")) return "View & edit your profile";
         if (label.contains("Document")) return "Verification & documents";
+        if (label.contains("Refer")) return "Invite partners, track rewards";
         if (label.contains("Support")) return "Help & support center";
         return "App & account settings";
+    }
+
+    // Per-item accent + soft background for the drawer icon badges, matching
+    // the colourful treatment used on the Profile screen so each row reads at
+    // a glance instead of a flat wall of rose.
+    private int drawerIconTint(String label, boolean background) {
+        int accent;
+        int bg;
+        if (label.contains("Dashboard")) { accent = ROSE; bg = ROSE_SOFT; }
+        else if (label.contains("Booking") || label.contains("Jobs")) { accent = Color.rgb(37, 160, 210); bg = Color.rgb(224, 243, 251); }
+        else if (label.contains("Earning")) { accent = Color.rgb(33, 172, 129); bg = Color.rgb(224, 247, 238); }
+        else if (label.contains("Plan")) { accent = Color.rgb(203, 128, 24); bg = Color.rgb(255, 243, 224); }
+        else if (label.contains("Service")) { accent = Color.rgb(236, 138, 48); bg = Color.rgb(255, 240, 226); }
+        else if (label.contains("Profile")) { accent = Color.rgb(137, 91, 219); bg = Color.rgb(243, 236, 255); }
+        else if (label.contains("Document")) { accent = Color.rgb(104, 122, 224); bg = Color.rgb(237, 239, 255); }
+        else if (label.contains("Refer")) { accent = Color.rgb(224, 86, 143); bg = Color.rgb(255, 233, 242); }
+        else if (label.contains("Support")) { accent = Color.rgb(37, 160, 210); bg = Color.rgb(224, 243, 251); }
+        else { accent = Color.rgb(118, 109, 128); bg = Color.rgb(239, 237, 242); }
+        return background ? bg : accent;
     }
 
     private View drawerSectionLabel(String label) {
@@ -9810,8 +11537,11 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         LinearLayout copy = vertical();
         copy.setPadding(dp(15), 0, 0, 0);
         copy.addView(text(partnerName(), 24, BLACK, true));
-        copy.addView(text("\u2605  " + partnerRatingText() + " (" + completedCount() + " reviews)", 14, BLACK, false), margin(-1, -2, 0, 6, 0, 0));
-        copy.addView(text("ID: " + partnerPublicId(), 14, MUTED, false), margin(-1, -2, 0, 4, 0, 0));
+        copy.addView(ratingLine(14), margin(-1, -2, 0, 6, 0, 0));
+        TextView profileHeroId = text("ID: " + partnerPublicId(), 14, MUTED, false);
+        profileHeroId.setSingleLine(true);
+        profileHeroId.setEllipsize(TextUtils.TruncateAt.END);
+        copy.addView(profileHeroId, margin(-1, -2, 0, 4, 0, 0));
         TextView verified = text("Verified Partner", 12, GREEN, true);
         verified.setGravity(Gravity.CENTER);
         verified.setBackground(round(Color.rgb(229, 249, 236), dp(14)));
@@ -9846,6 +11576,8 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         card.addView(profileDivider());
         card.addView(profileActionRow("\u20B9", "Earnings", "View earnings, history and transactions"));
         card.addView(profileDivider());
+        card.addView(profileActionRow("\u2605", "My Plan", "Subscription, commission and free trial"));
+        card.addView(profileDivider());
         card.addView(profileActionRow("\u2692", "My Services", "Manage services and request matching"));
         card.addView(profileDivider());
         card.addView(profileActionRow("\u2699", "Settings", "Preferences and account setup"));
@@ -9873,8 +11605,11 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         LinearLayout copy = vertical();
         copy.setPadding(dp(15), 0, 0, 0);
         copy.addView(text(partnerName(), 23, BLACK, true));
-        copy.addView(text("\u2605  " + partnerRatingText() + " (" + completedCount() + " reviews)", 13, BLACK, false), margin(-1, -2, 0, 6, 0, 0));
-        copy.addView(text("ID: " + partnerPublicId(), 13, MUTED, false), margin(-1, -2, 0, 4, 0, 0));
+        copy.addView(ratingLine(13), margin(-1, -2, 0, 6, 0, 0));
+        TextView summaryId = text("ID: " + partnerPublicId(), 13, MUTED, false);
+        summaryId.setSingleLine(true);
+        summaryId.setEllipsize(TextUtils.TruncateAt.END);
+        copy.addView(summaryId, margin(-1, -2, 0, 4, 0, 0));
         TextView verified = text("\u2713  Verified Partner", 12, GREEN, true);
         verified.setGravity(Gravity.CENTER);
         verified.setSingleLine(true);
@@ -9952,6 +11687,7 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         list.addView(profileActionRow("?", "Support", "Help center and support requests"));
         list.addView(profileActionRow("i", "Legal & Information", "Privacy, terms and account deletion"));
         list.addView(profileActionRow("\u20B9", "Earnings", "View earnings, history and transactions"));
+        list.addView(profileActionRow("\u2605", "My Plan", "Subscription, commission and free trial"));
         list.addView(profileActionRow("\u2692", "My Services", "Manage services and request matching"));
         list.addView(profileActionRow("\u2699", "Settings", "Preferences and account setup"));
         return list;
@@ -10001,6 +11737,7 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         if (title.contains("Personal")) return R.drawable.ic_partner_info_user;
         if (title.contains("Document")) return R.drawable.ic_partner_doc_certificate;
         if (title.contains("Legal")) return R.drawable.ic_partner_info_shield;
+        if (title.contains("Plan")) return R.drawable.ic_partner_earn_gift;
         if (title.contains("Earning")) return R.drawable.ic_partner_earn_wallet;
         if (title.contains("Service")) return R.drawable.ic_partner_service_header;
         if (title.contains("Setting")) return R.drawable.ic_partner_settings_sliders;
@@ -10012,6 +11749,7 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         if (title.contains("Personal")) return Color.rgb(37, 160, 210);
         if (title.contains("Document")) return Color.rgb(104, 122, 224);
         if (title.contains("Legal")) return ROSE;
+        if (title.contains("Plan")) return Color.rgb(203, 128, 24);
         if (title.contains("Earning")) return Color.rgb(33, 172, 129);
         if (title.contains("Service")) return Color.rgb(236, 138, 48);
         if (title.contains("Setting")) return Color.rgb(137, 91, 219);
@@ -10023,6 +11761,7 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         if (title.contains("Personal")) return Color.rgb(224, 247, 255);
         if (title.contains("Document")) return Color.rgb(237, 239, 255);
         if (title.contains("Legal")) return ROSE_SOFT;
+        if (title.contains("Plan")) return Color.rgb(255, 244, 222);
         if (title.contains("Earning")) return Color.rgb(226, 249, 242);
         if (title.contains("Service")) return Color.rgb(255, 237, 220);
         if (title.contains("Setting")) return Color.rgb(244, 238, 255);
@@ -10206,7 +11945,15 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         LinearLayout quick = vertical();
         quick.setPadding(dp(12), 0, 0, 0);
         quick.addView(virtualIdSmallLabel(isStaffSession() ? "Staff ID" : "Partner ID"));
-        quick.addView(text(partnerPublicId(), 18, BLACK, true), margin(-1, -2, 0, 1, 0, 8));
+        // Partner ID must sit on a single line inside the narrow right column
+        // next to the QR. Keep it one line and shrink to fit the longest IDs.
+        TextView partnerIdValue = text(partnerPublicId(), 16, BLACK, true);
+        partnerIdValue.setSingleLine(true);
+        partnerIdValue.setHorizontallyScrolling(true);
+        partnerIdValue.setEllipsize(TextUtils.TruncateAt.END);
+        TextViewCompat.setAutoSizeTextTypeUniformWithConfiguration(
+                partnerIdValue, 11, 16, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+        quick.addView(partnerIdValue, margin(-1, -2, 0, 1, 0, 8));
         quick.addView(virtualIdSmallLabel("Security Code"));
         quick.addView(text(virtualIdSecurityCode(), 16, ROSE_DARK, true), margin(-1, -2, 0, 1, 0, 8));
         quick.addView(virtualIdSmallLabel("City"));
@@ -10496,6 +12243,9 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
             }
             syncPartnerStatus(true);
             showDashboard();
+            if (online) {
+                maybePromptAvailability();
+            }
         });
         addPressAnimation(toggle);
         card.addView(toggle, new LinearLayout.LayoutParams(dp(68), dp(38)));
@@ -10938,9 +12688,31 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
     }
 
     private String partnerRatingText() {
-        int completed = completedCount();
-        float rating = completed == 0 ? 4.8f : Math.min(5.0f, 4.6f + (completed * 0.02f));
-        return String.format(Locale.US, "%.1f", rating);
+        // Realtime rating straight from the backend. No fabricated numbers:
+        // a partner with no reviews yet shows "New" instead of a fake score.
+        if (backendStatsLoaded && !isStaffSession()) {
+            if (reviewCount() <= 0 || backendRating <= 0f) return "New";
+            return String.format(Locale.US, "%.1f", backendRating);
+        }
+        return "New";
+    }
+
+    /** Actual number of customer reviews behind the rating (realtime). */
+    private int reviewCount() {
+        if (backendStatsLoaded && !isStaffSession()) return backendRatingCount;
+        return 0;
+    }
+
+    /** Single-line "★ rating (N reviews)" row that reads realtime values. */
+    private TextView ratingLine(int sizeSp) {
+        int reviews = reviewCount();
+        String label = reviews <= 0
+                ? "\u2605  New \u00B7 No reviews yet"
+                : "\u2605  " + partnerRatingText() + " (" + reviews + (reviews == 1 ? " review)" : " reviews)");
+        TextView line = text(label, sizeSp, BLACK, false);
+        line.setSingleLine(true);
+        line.setEllipsize(TextUtils.TruncateAt.END);
+        return line;
     }
 
     private int responseRate() {
@@ -11828,6 +13600,10 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         clearContentForScreen("arrival_estimate");
         content.setBackgroundColor(Color.rgb(255, 253, 253));
         content.addView(newRequestHeader(booking, true), margin(-1, -2, 0, 0, 0, 20));
+        String scheduleText = scheduledPopupText(booking);
+        if (!TextUtils.isEmpty(scheduleText)) {
+            content.addView(scheduledSlotBanner(scheduleText), margin(-1, -2, 0, 0, 0, 14));
+        }
         content.addView(requestAvailabilityNotice(), margin(-1, -2, 0, 0, 0, 16));
         content.addView(thinDivider(), new LinearLayout.LayoutParams(-1, dp(1)));
 
@@ -11850,12 +13626,12 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         String[] labels = {"Within 10 minutes", "Within 15 minutes", "Within 20 minutes", "Within 30 minutes", "Within 45 minutes", "Within 1 hour"};
         int[] selected = {3};
         int[] icons = {
-                R.drawable.ic_partner_stat_calendar,
-                R.drawable.ic_partner_earn_chart,
-                R.drawable.ic_partner_earn_wallet,
-                R.drawable.ic_partner_info_id,
-                R.drawable.ic_partner_settings_alert,
-                R.drawable.ic_partner_service_location
+                R.drawable.ic_partner_time_clock,
+                R.drawable.ic_partner_time_clock,
+                R.drawable.ic_partner_time_clock,
+                R.drawable.ic_partner_time_clock,
+                R.drawable.ic_partner_time_clock,
+                R.drawable.ic_partner_time_clock
         };
         List<LinearLayout> rows = new ArrayList<>();
         List<ImageView> rowIcons = new ArrayList<>();
@@ -11901,6 +13677,10 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
             acceptBookingWithArrivalEstimate(booking, minutes[selected[0]], labels[selected[0]]);
         });
         content.addView(accept, margin(-1, 56, 8, 12, 8, 4));
+
+        if (isCleaningOwnerBooking(booking)) {
+            content.addView(cleaningHelperCard(booking, true), margin(-1, -2, 8, 0, 8, 8));
+        }
 
         TextView cancel = text("Not now", 14, MUTED, true);
         cancel.setGravity(Gravity.CENTER);
@@ -12975,6 +14755,15 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
             showCompanyBookingLiveDetail(booking);
             return;
         }
+        // Block Start Service for cleaning bookings until helper choice is saved.
+        if (step == ServiceStatusStep.STARTED && isCleaningOwnerBooking(booking)
+                && !cleaningHelperChosen(booking.id)) {
+            Toast.makeText(this,
+                    "Choose a helper or select \"No helper\" before starting the job.",
+                    Toast.LENGTH_LONG).show();
+            showCleaningHelperPicker(booking);
+            return;
+        }
         action.animate()
                 .scaleX(0.985f)
                 .scaleY(0.985f)
@@ -13598,42 +15387,213 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
     @SuppressLint("MissingPermission")
     private void syncCurrentPartnerLocation() {
         if (!featureEnabled("partner_location")) return;
-        if (!hasLocationPermission() || backendClient == null) {
-            return;
-        }
-        if (locationManager == null) {
-            locationManager = (LocationManager) getSystemService(LOCATION_SERVICE);
-        }
-        if (locationManager == null) {
-            return;
-        }
-        if (!anyLocationProviderEnabled()) {
-            return;
-        }
+        if (!hasLocationPermission() || backendClient == null) return;
         Location cached = bestCachedLocation();
         if (cached != null) {
-            backendClient.updateLocation(locationPayload(cached), "", null);
+            dispatchLocationUpdate(cached, false);
             return;
         }
+        if (fusedLocationClient != null) {
+            fusedLocationClient.getCurrentLocation(Priority.PRIORITY_BALANCED_POWER_ACCURACY, null)
+                    .addOnSuccessListener(location -> {
+                        if (location == null || !LocationQuality.usable(location)) return;
+                        lastTrustedLocation = location;
+                        lastTrustedLocationAt = System.currentTimeMillis();
+                        dispatchLocationUpdate(location, false);
+                    });
+            return;
+        }
+        // Fallback to legacy LocationManager
+        if (locationManager == null) locationManager = (LocationManager) getSystemService(LOCATION_SERVICE);
+        if (locationManager == null || !anyLocationProviderEnabled()) return;
         String provider = gpsProviderEnabled() ? LocationManager.GPS_PROVIDER : LocationManager.NETWORK_PROVIDER;
         try {
             locationManager.requestSingleUpdate(provider, location -> {
                 if (!LocationQuality.usable(location)) return;
-                backendClient.updateLocation(locationPayload(location), "", null);
+                dispatchLocationUpdate(location, false);
             }, Looper.getMainLooper());
-        } catch (Exception ignored) {
-            // Active-job tracking will request a fresh fix again when required.
+        } catch (Exception ignored) {}
+    }
+
+    /** Sends a location update to the backend and, on success, persists the timestamp. */
+    private void dispatchLocationUpdate(Location location, boolean showFeedback) {
+        if (location == null || backendClient == null) return;
+        backendClient.updateLocation(locationPayload(location), "", new BackendClient.JsonCallback() {
+            @Override
+            public void onSuccess(JSONObject object) {
+                if (prefs != null) {
+                    prefs.edit().putLong(KEY_LOCATION_LAST_UPDATED_AT, System.currentTimeMillis()).apply();
+                }
+                if (showFeedback && activityResumed && !activityDestroyed) {
+                    Toast.makeText(MainActivity.this, "\u2713  Location updated", Toast.LENGTH_SHORT).show();
+                    if ("services".equals(activeTab)) showMyServicesTool();
+                }
+            }
+            @Override
+            public void onError(String message) {
+                if (showFeedback && activityResumed && !activityDestroyed) {
+                    String userMessage = (message != null && message.contains("422"))
+                            ? "Location rejected: " + message.replaceFirst("HTTP 422: ", "")
+                            : "Location update failed. Check your connection and try again.";
+                    Toast.makeText(MainActivity.this, userMessage, Toast.LENGTH_LONG).show();
+                }
+            }
+        });
+    }
+
+    /**
+     * Triggered by the manual "Use my current location" / "Update my location" button.
+     * Handles: permission denied, location services off, stale/unavailable fix, network errors.
+     */
+    @SuppressLint("MissingPermission")
+    private void updateLocationManually(TextView statusView) {
+        if (!featureEnabled("partner_location")) {
+            Toast.makeText(this, "Location feature is temporarily unavailable.", Toast.LENGTH_SHORT).show();
+            return;
         }
+        if (!hasLocationPermission()) {
+            requestJobLocationPermission();
+            return;
+        }
+        if (!anyLocationProviderEnabled()) {
+            showPartnerLocationSettingsDialog(true);
+            return;
+        }
+        if (statusView != null) {
+            statusView.setText("Getting location\u2026");
+            statusView.setTextColor(MUTED);
+        }
+        requestFreshLocationForManualUpdate(statusView);
+    }
+
+    /**
+     * Requests a fresh location for the manual "Use My Location" button.
+     *
+     * getCurrentLocation(token=null) returns null immediately when no cached fix
+     * exists (common on emulator cold-start and after GPS is toggled). Instead we
+     * use requestLocationUpdates with a short timeout so the OS actually scans.
+     * The mock-location gate is intentionally absent here (see LocationQuality.usable).
+     */
+    @SuppressLint("MissingPermission")
+    private void requestFreshLocationForManualUpdate(TextView statusView) {
+        final long TIMEOUT_MS = 8_000L;
+        final boolean[] done = {false};
+
+        java.util.function.Consumer<Location> onResult = location -> {
+            if (done[0]) return;
+            done[0] = true;
+            if (location != null && LocationQuality.usable(location)) {
+                lastTrustedLocation = location;
+                lastTrustedLocationAt = System.currentTimeMillis();
+                dispatchLocationUpdate(location, true);
+            } else {
+                if (statusView != null) statusView.setText(locationLastUpdatedLabel());
+                Toast.makeText(this,
+                        "Could not get a fresh location. Move to an open area and try again.",
+                        Toast.LENGTH_LONG).show();
+            }
+        };
+
+        if (fusedLocationClient != null) {
+            // PRIORITY_HIGH_ACCURACY requires ACCESS_FINE_LOCATION. When only
+            // ACCESS_COARSE_LOCATION is granted (emulator permission dialog answered
+            // with "Approximate"), Play Services silently drops the request and never
+            // calls onLocationResult. Use BALANCED when fine is absent.
+            int fusedPriority = (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                    == PackageManager.PERMISSION_GRANTED)
+                    ? Priority.PRIORITY_HIGH_ACCURACY
+                    : Priority.PRIORITY_BALANCED_POWER_ACCURACY;
+            LocationRequest req = new LocationRequest.Builder(1_000L)
+                    .setPriority(fusedPriority)
+                    .setMaxUpdates(1)
+                    .build();
+            LocationCallback cb = new LocationCallback() {
+                @Override public void onLocationResult(LocationResult result) {
+                    fusedLocationClient.removeLocationUpdates(this);
+                    refreshHandler.removeCallbacksAndMessages(this);
+                    onResult.accept(result.getLastLocation());
+                }
+            };
+            try {
+                fusedLocationClient.requestLocationUpdates(req, cb, Looper.getMainLooper());
+                refreshHandler.postDelayed(() -> {
+                    fusedLocationClient.removeLocationUpdates(cb);
+                    onResult.accept(null);
+                }, TIMEOUT_MS);
+                return;
+            } catch (Exception ignored) {
+                // fall through to legacy path
+            }
+        }
+        // Legacy LocationManager fallback
+        if (locationManager == null) locationManager = (LocationManager) getSystemService(LOCATION_SERVICE);
+        if (locationManager == null) {
+            if (statusView != null) statusView.setText(locationLastUpdatedLabel());
+            Toast.makeText(this, "Location request failed. Try again.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String provider = gpsProviderEnabled() ? LocationManager.GPS_PROVIDER : LocationManager.NETWORK_PROVIDER;
+        LocationListener legacyListener = new LocationListener() {
+            @Override public void onLocationChanged(Location location) {
+                locationManager.removeUpdates(this);
+                refreshHandler.removeCallbacksAndMessages(this);
+                onResult.accept(location);
+            }
+        };
+        try {
+            locationManager.requestLocationUpdates(provider, 0L, 0f, legacyListener, Looper.getMainLooper());
+            refreshHandler.postDelayed(() -> {
+                locationManager.removeUpdates(legacyListener);
+                onResult.accept(null);
+            }, TIMEOUT_MS);
+        } catch (Exception ignored) {
+            if (statusView != null) statusView.setText(locationLastUpdatedLabel());
+            Toast.makeText(this, "Location request failed. Try again.", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private String locationLastUpdatedLabel() {
+        if (prefs == null) return "Location not yet updated";
+        long at = prefs.getLong(KEY_LOCATION_LAST_UPDATED_AT, 0L);
+        if (at <= 0L) return "Location not yet updated";
+        long diffMs = System.currentTimeMillis() - at;
+        if (diffMs < 60_000L) return "Updated just now";
+        if (diffMs < 3_600_000L) return "Updated " + (diffMs / 60_000L) + " min ago";
+        if (diffMs < 86_400_000L) return "Updated " + (diffMs / 3_600_000L) + " hr ago";
+        return "Updated " + (diffMs / 86_400_000L) + " day(s) ago";
     }
 
     @SuppressLint("MissingPermission")
     private void startAvailabilityLocationTracking() {
         if (isStaffSession() || !online || !featureEnabled("partner_location")) return;
-        if (!hasLocationPermission() || !anyLocationProviderEnabled() || backendClient == null) return;
-        if (availabilityLocationListener != null) return;
-        if (locationManager == null) {
-            locationManager = (LocationManager) getSystemService(LOCATION_SERVICE);
+        if (!hasLocationPermission() || backendClient == null) return;
+        if (fusedAvailabilityCallback != null) return;
+        LocationRequest request = new LocationRequest.Builder(AVAILABILITY_LOCATION_INTERVAL_MS)
+                .setPriority(Priority.PRIORITY_BALANCED_POWER_ACCURACY)
+                .setMinUpdateIntervalMillis(AVAILABILITY_LOCATION_INTERVAL_MS / 2)
+                .build();
+        fusedAvailabilityCallback = new LocationCallback() {
+            @Override
+            public void onLocationResult(LocationResult result) {
+                Location location = result.getLastLocation();
+                if (location == null || !LocationQuality.better(location, lastTrustedLocation)) return;
+                lastTrustedLocation = location;
+                lastTrustedLocationAt = System.currentTimeMillis();
+                backendClient.updateLocation(locationPayload(location), "", null);
+            }
+        };
+        if (fusedLocationClient != null) {
+            try {
+                fusedLocationClient.requestLocationUpdates(request, fusedAvailabilityCallback, Looper.getMainLooper());
+                syncCurrentPartnerLocation();
+                return;
+            } catch (Exception ignored) {
+                fusedAvailabilityCallback = null;
+            }
         }
+        // Fallback to legacy LocationManager
+        if (!anyLocationProviderEnabled()) return;
+        if (locationManager == null) locationManager = (LocationManager) getSystemService(LOCATION_SERVICE);
         if (locationManager == null) return;
         availabilityLocationListener = location -> {
             if (!LocationQuality.better(location, lastTrustedLocation)) return;
@@ -13643,22 +15603,10 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         };
         try {
             if (gpsProviderEnabled()) {
-                locationManager.requestLocationUpdates(
-                        LocationManager.GPS_PROVIDER,
-                        AVAILABILITY_LOCATION_INTERVAL_MS,
-                        0f,
-                        availabilityLocationListener,
-                        Looper.getMainLooper()
-                );
+                locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, AVAILABILITY_LOCATION_INTERVAL_MS, 0f, availabilityLocationListener, Looper.getMainLooper());
             }
             if (locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
-                locationManager.requestLocationUpdates(
-                        LocationManager.NETWORK_PROVIDER,
-                        AVAILABILITY_LOCATION_INTERVAL_MS,
-                        0f,
-                        availabilityLocationListener,
-                        Looper.getMainLooper()
-                );
+                locationManager.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, AVAILABILITY_LOCATION_INTERVAL_MS, 0f, availabilityLocationListener, Looper.getMainLooper());
             }
             syncCurrentPartnerLocation();
         } catch (Exception ignored) {
@@ -13667,11 +15615,12 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
     }
 
     private void stopAvailabilityLocationTracking() {
+        if (fusedLocationClient != null && fusedAvailabilityCallback != null) {
+            try { fusedLocationClient.removeLocationUpdates(fusedAvailabilityCallback); } catch (Exception ignored) {}
+        }
+        fusedAvailabilityCallback = null;
         if (locationManager != null && availabilityLocationListener != null) {
-            try {
-                locationManager.removeUpdates(availabilityLocationListener);
-            } catch (Exception ignored) {
-            }
+            try { locationManager.removeUpdates(availabilityLocationListener); } catch (Exception ignored) {}
         }
         availabilityLocationListener = null;
     }
@@ -13817,7 +15766,7 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
             if (showError) Toast.makeText(this, "Fake/mock location detected. Disable it to continue.", Toast.LENGTH_LONG).show();
             return false;
         }
-        if (!LocationQuality.usable(location)) {
+        if (!LocationQuality.usableForJob(location)) {
             if (showError) Toast.makeText(this, "Fresh precise location required. Enable precise location and try again in an open area.", Toast.LENGTH_LONG).show();
             return false;
         }
@@ -14057,6 +16006,11 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
             refreshHandler.removeCallbacks(refreshRunnable);
             refreshRunnable = null;
         }
+        double syncLat = Double.NaN, syncLng = Double.NaN;
+        if (lastTrustedLocation != null) {
+            syncLat = lastTrustedLocation.getLatitude();
+            syncLng = lastTrustedLocation.getLongitude();
+        }
         backendClient.upsertPartnerProfile(
                 partnerName(),
                 partnerPhone(),
@@ -14067,6 +16021,9 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
                 serviceAreaLabel(),
                 fcmToken(),
                 partnerPhoto(),
+                null,
+                syncLat,
+                syncLng,
                 new BackendClient.JsonCallback() {
                     @Override
                     public void onSuccess(JSONObject object) {
@@ -14141,6 +16098,8 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         backendActiveJobs = Math.max(0, jsonInt(stats, "activeJobs", 0));
         backendCompletedJobs = Math.max(0, jsonInt(stats, "completedJobs", 0));
         backendResponseRate = Math.max(0, Math.min(100, jsonInt(stats, "responseRate", 0)));
+        backendRating = (float) Math.max(0d, Math.min(5d, stats.optDouble("rating", 0d)));
+        backendRatingCount = Math.max(0, jsonInt(stats, "ratingCount", 0));
         backendTodayEarnings = Math.max(0, jsonInt(stats, "todayEarnings", 0));
         backendWeekEarnings = Math.max(0, jsonInt(stats, "weekEarnings", 0));
         backendMonthEarnings = Math.max(0, jsonInt(stats, "monthEarnings", 0));
@@ -15146,6 +17105,11 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         parsed.serviceId = ServiceRouting.canonicalServiceId(jsonString(object, "serviceId",
                 jsonString(object, "serviceType", jsonString(object, "serviceCategory", service))));
         if (TextUtils.isEmpty(parsed.serviceId)) parsed.serviceId = ServiceRouting.canonicalServiceId(service);
+        // Scheduling fields (sent by backend serializer / FCM data)
+        parsed.bookingType = jsonString(object, "bookingType", "instant");
+        parsed.scheduledDate = jsonString(object, "scheduledDate", "");
+        parsed.scheduledSlot = jsonString(object, "scheduledSlot", "");
+        parsed.scheduledSlotLabel = jsonString(object, "scheduledSlotLabel", "");
         return parsed;
     }
 
@@ -15543,16 +17507,18 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
     }
 
     private boolean partnerMatchesBooking(PartnerBooking booking) {
-        if (booking.lat == 0 || booking.lng == 0) {
-            return true;
-        }
+        if (booking == null) return false;
+        Location partnerLocation = bestCachedLocation();
+        if (partnerLocation == null) return false;
         double radiusKm = Math.max(25, serviceRadiusKm());
-        double distance = distanceKm(26.1445, 91.7362, booking.lat, booking.lng);
-        if (distance <= radiusKm) {
+        if (NearbyBookingMatcher.matches(partnerLocation.getLatitude(), partnerLocation.getLongitude(),
+                booking.lat, booking.lng, radiusKm)) {
             return true;
         }
         String city = booking.city == null ? "" : booking.city.toLowerCase(Locale.US);
-        return city.contains("guwahati") && distance <= Math.max(radiusKm, 60);
+        return city.contains("guwahati") && NearbyBookingMatcher.matches(
+                partnerLocation.getLatitude(), partnerLocation.getLongitude(),
+                booking.lat, booking.lng, Math.max(radiusKm, 60));
     }
 
     private String value(DocumentSnapshot document, String key, String fallback) {
@@ -15984,6 +17950,96 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         }
     }
 
+    /**
+     * Returns a short human label for a scheduled booking's slot, or "" for an
+     * instant booking. Prefers the backend-provided label; otherwise builds one
+     * from the raw slot key.
+     */
+    private String scheduledPopupText(PartnerBooking booking) {
+        if (booking == null || !"scheduled".equalsIgnoreCase(booking.bookingType)) return "";
+        // Backend usually sends a ready label like "Tomorrow Afternoon (12pm – 5pm)".
+        if (!TextUtils.isEmpty(booking.scheduledSlotLabel)) return booking.scheduledSlotLabel;
+        // Otherwise build one ourselves from the date + slot so the partner still
+        // sees exactly when the customer wants the service (never a blank).
+        String slot = booking.scheduledSlot == null ? "" : booking.scheduledSlot.toLowerCase(Locale.US);
+        String slotLabel = "";
+        if ("morning".equals(slot)) slotLabel = "Morning (6am – 12pm)";
+        else if ("afternoon".equals(slot)) slotLabel = "Afternoon (12pm – 5pm)";
+        else if ("evening".equals(slot)) slotLabel = "Evening (5pm – 10pm)";
+        String dayLabel = scheduledDayLabel(booking.scheduledDate);
+        if (!TextUtils.isEmpty(dayLabel) && !TextUtils.isEmpty(slotLabel)) return dayLabel + " " + slotLabel;
+        if (!TextUtils.isEmpty(dayLabel)) return dayLabel;
+        return slotLabel;
+    }
+
+    /**
+     * Converts a backend "yyyy-MM-dd" (IST) scheduled date into a friendly day
+     * label: "Today", "Tomorrow", or e.g. "16 May". Returns "" if unparseable.
+     */
+    private String scheduledDayLabel(String isoDate) {
+        if (TextUtils.isEmpty(isoDate)) return "";
+        String raw = isoDate.trim();
+        try {
+            java.util.TimeZone ist = java.util.TimeZone.getTimeZone("Asia/Kolkata");
+            SimpleDateFormat parser = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
+            parser.setTimeZone(ist);
+            Calendar target = Calendar.getInstance(ist);
+            target.setTime(parser.parse(raw));
+            Calendar today = Calendar.getInstance(ist);
+            Calendar tomorrow = Calendar.getInstance(ist);
+            tomorrow.add(Calendar.DAY_OF_MONTH, 1);
+            if (sameDay(target, today)) return "Today";
+            if (sameDay(target, tomorrow)) return "Tomorrow";
+            SimpleDateFormat pretty = new SimpleDateFormat("d MMM", Locale.US);
+            pretty.setTimeZone(ist);
+            return pretty.format(target.getTime());
+        } catch (Exception ignored) {
+            return raw;
+        }
+    }
+
+    private boolean sameDay(Calendar a, Calendar b) {
+        return a.get(Calendar.YEAR) == b.get(Calendar.YEAR)
+                && a.get(Calendar.DAY_OF_YEAR) == b.get(Calendar.DAY_OF_YEAR);
+    }
+
+    /**
+     * The "when does the customer want the service" text shown on the incoming
+     * booking popup. Scheduled bookings show their slot label; everything else
+     * falls back to the customer-provided date/time in {@code booking.time}.
+     * Returns "" only when no useful information is available.
+     */
+    private String requestedWhenText(PartnerBooking booking) {
+        if (booking == null) return "";
+        String scheduled = scheduledPopupText(booking);
+        if (!TextUtils.isEmpty(scheduled)) {
+            return scheduled;
+        }
+        String raw = booking.time == null ? "" : booking.time.trim();
+        // Skip the generic placeholder that means "no specific time requested".
+        if (TextUtils.isEmpty(raw) || raw.equalsIgnoreCase("Partner provides arrival ETA")) {
+            return "As soon as possible";
+        }
+        return raw;
+    }
+
+    /** A rose banner highlighting the scheduled slot the customer needs. */
+    private View scheduledSlotBanner(String scheduleText) {
+        LinearLayout banner = horizontal();
+        banner.setGravity(Gravity.CENTER_VERTICAL);
+        banner.setPadding(dp(14), dp(12), dp(14), dp(12));
+        banner.setBackground(stroke(Color.rgb(255, 244, 247), ROSE, dp(14)));
+        TextView icon = text("\uD83D\uDD52", 18, ROSE, true);
+        icon.setGravity(Gravity.CENTER);
+        banner.addView(icon, new LinearLayout.LayoutParams(dp(34), dp(34)));
+        LinearLayout copy = vertical();
+        copy.setPadding(dp(12), 0, 0, 0);
+        copy.addView(text("Customer needs you", 11, MUTED, false));
+        copy.addView(text(scheduleText, 14, BLACK, true), margin(-1, -2, 0, 1, 0, 0));
+        banner.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
+        return banner;
+    }
+
     private View incomingRequestPopupViewV2(PartnerBooking booking) {
         LinearLayout card = vertical();
         card.setPadding(dp(12), dp(12), dp(12), dp(12));
@@ -16000,10 +18056,14 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         header.addView(bellBadge, new LinearLayout.LayoutParams(dp(58), dp(58)));
         startSmallBellAnimation(bell);
 
+        boolean scheduledBooking = booking != null && "scheduled".equalsIgnoreCase(booking.bookingType);
         LinearLayout titleCopy = vertical();
         titleCopy.setPadding(dp(10), 0, 0, 0);
-        titleCopy.addView(text("New Booking Received", 17, BLACK, true));
-        titleCopy.addView(text("Respond before another partner accepts", 11, MUTED, false), margin(-1, -2, 0, 4, 0, 0));
+        titleCopy.addView(text(scheduledBooking ? "Scheduled Booking" : "New Booking Received", 17, BLACK, true));
+        titleCopy.addView(text(scheduledBooking
+                        ? "Customer booked you for a later slot"
+                        : "Respond before another partner accepts", 11, MUTED, false),
+                margin(-1, -2, 0, 4, 0, 0));
         header.addView(titleCopy, new LinearLayout.LayoutParams(0, -2, 1));
 
         TextView count = text("1", 14, Color.WHITE, true);
@@ -16018,6 +18078,14 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         details.addView(popupDividerV2());
         String nearby = distanceLabel(booking);
         details.addView(popupInfoRowV2("Distance", TextUtils.isEmpty(nearby) ? "Nearby" : nearby, "\uD83D\uDCCD"));
+        // Always tell the partner WHEN the customer wants the service: scheduled
+        // bookings show their slot label, instant bookings show the requested
+        // date/time (or "As soon as possible" when none was provided).
+        String whenText = requestedWhenText(booking);
+        if (!TextUtils.isEmpty(whenText)) {
+            details.addView(popupDividerV2());
+            details.addView(popupInfoRowV2("Customer wants it", whenText, "\uD83D\uDD52"));
+        }
         card.addView(details, margin(-1, -2, 0, 0, 0, 8));
 
         LinearLayout timerRow = horizontal();
@@ -17326,7 +19394,9 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         TextView button = text(label, 15, Color.WHITE, true);
         button.setGravity(Gravity.CENTER);
         button.setBackground(gradient(ROSE, Color.rgb(218, 75, 88), dp(16)));
-        button.setElevation(dp(4));
+        // Flat, shadow-free primary button for a clean, modern, professional look.
+        button.setElevation(0f);
+        button.setStateListAnimator(null);
         addPressAnimation(button);
         return button;
     }
@@ -17880,6 +19950,9 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         LinearLayout row = horizontal();
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(dp(2), dp(16), dp(2), dp(16));
+        // Informational display row — not interactive.
+        row.setClickable(false);
+        row.setFocusable(false);
         row.addView(coloredIconBadge(iconRes, bg, accent, 54, 13), new LinearLayout.LayoutParams(dp(54), dp(54)));
         LinearLayout copy = vertical();
         copy.setPadding(dp(16), 0, dp(8), 0);
@@ -17888,10 +19961,10 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         sub.setLineSpacing(dp(2), 1f);
         copy.addView(sub, margin(-1, -2, 0, 4, 0, 0));
         row.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
-        TextView chip = text(status, status.length() > 12 ? 8 : 10, accent, true);
+        TextView chip = text(status, status.length() > 12 ? 8 : 10, Color.rgb(100, 100, 108), true);
         chip.setGravity(Gravity.CENTER);
         chip.setSingleLine(true);
-        chip.setBackground(round(bg, dp(12)));
+        chip.setBackground(round(Color.rgb(238, 238, 242), dp(12)));
         row.addView(chip, new LinearLayout.LayoutParams(status.length() > 12 ? dp(96) : dp(74), dp(28)));
         return row;
     }
@@ -20060,7 +22133,44 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         card.addView(myServiceDetailRow(R.drawable.ic_partner_service_wifi, Color.rgb(229, 249, 237), GREEN, "Online Status", online ? "Online and receiving requests" : "Offline", "", () -> toggleOnlineFromServices(), true));
         card.addView(separator(), new LinearLayout.LayoutParams(-1, 1));
         card.addView(myServiceDetailRow(R.drawable.ic_partner_service_target, Color.rgb(237, 239, 255), Color.rgb(72, 100, 219), "Service Radius", serviceRadiusLabel(), "Locked", () -> Toast.makeText(this, "Service radius is managed by ApnaServo matching rules.", Toast.LENGTH_SHORT).show(), false));
+        card.addView(separator(), new LinearLayout.LayoutParams(-1, 1));
+        card.addView(locationUpdateRow());
         return card;
+    }
+
+    private View locationUpdateRow() {
+        LinearLayout row = horizontal();
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(14), 0, dp(14));
+        row.addView(coloredIconBadge(R.drawable.ic_partner_service_location, Color.rgb(255, 243, 230), Color.rgb(236, 138, 48), 50, 11),
+                new LinearLayout.LayoutParams(dp(50), dp(50)));
+
+        LinearLayout copy = vertical();
+        copy.setPadding(dp(14), 0, dp(8), 0);
+        copy.addView(text("Service Location", 12, MUTED, false));
+        boolean hasPermission = hasLocationPermission();
+        boolean locationEnabled = anyLocationProviderEnabled();
+        String statusText;
+        if (!hasPermission) {
+            statusText = "Location permission required";
+        } else if (!locationEnabled) {
+            statusText = "Location services are off";
+        } else {
+            statusText = locationLastUpdatedLabel();
+        }
+        TextView statusView = text(statusText, 14, BLACK, true);
+        statusView.setMaxLines(2);
+        copy.addView(statusView, margin(-1, -2, 0, 4, 0, 0));
+        row.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
+
+        boolean alreadyUpdated = prefs != null && prefs.getLong(KEY_LOCATION_LAST_UPDATED_AT, 0L) > 0L;
+        String buttonLabel = alreadyUpdated ? "Update" : "Use My Location";
+        TextView updateBtn = serviceEditChip(buttonLabel);
+        updateBtn.setOnClickListener(view -> updateLocationManually(statusView));
+        row.addView(updateBtn, new LinearLayout.LayoutParams(dp(90), dp(34)));
+        row.setOnClickListener(view -> updateLocationManually(statusView));
+        addPressAnimation(row);
+        return row;
     }
 
     private View myServiceDetailRow(int iconRes, int bg, int accent, String title, String value, String actionLabel, Runnable action, boolean showToggle) {
@@ -20438,6 +22548,14 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
             showEarnings();
             return;
         }
+        if (label.contains("Plan")) {
+            showPartnerPlanScreen();
+            return;
+        }
+        if (label.contains("Refer")) {
+            showReferralTool();
+            return;
+        }
         if (label.contains("Settings")) {
             showSettingsTool();
             return;
@@ -20464,7 +22582,21 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
             if (completed[0] || logoutGeneration != sessionGeneration) return;
             completed[0] = true;
             teardownPartnerSession();
-            if (googleSignInClient != null) googleSignInClient.signOut();
+            CredentialManager.create(this).clearCredentialStateAsync(
+                    new ClearCredentialStateRequest(),
+                    new android.os.CancellationSignal(),
+                    ContextCompat.getMainExecutor(this),
+                    new CredentialManagerCallback<Void, ClearCredentialException>() {
+                        @Override
+                        public void onResult(Void result) {
+                        }
+
+                        @Override
+                        public void onError(ClearCredentialException error) {
+                            android.util.Log.w("MainActivity", "Unable to clear Google credential state", error);
+                        }
+                    }
+            );
             if (firebaseAuth != null) firebaseAuth.signOut();
             NotificationManager notificationManager = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
             if (notificationManager != null) notificationManager.cancelAll();
@@ -20713,6 +22845,7 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         if (label.contains("Legal")) return "Privacy, terms and account deletion";
         if (label.contains("Support")) return "Chat, complain, or raise an issue";
         if (label.contains("Password")) return "Update your account access securely";
+        if (label.contains("Refer")) return "Invite partners and track their progress";
         return "View earnings, history and transactions";
     }
 
@@ -21081,10 +23214,349 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         }
     }
 
+    // ── Cleaning Helper ──────────────────────────────────────────────────────
+
+    private boolean isCleaningOwnerBooking(PartnerBooking booking) {
+        if (booking == null || isStaffSession()) return false;
+        String sid = ServiceRouting.canonicalServiceId(booking.serviceId);
+        if (TextUtils.isEmpty(sid)) sid = ServiceRouting.canonicalServiceId(booking.service);
+        return "cleaning".equals(sid);
+    }
+
+    private String cleaningHelperChoice(String bookingId) {
+        return prefs.getString(KEY_CLEANING_HELPER_CHOICE + bookingId, "");
+    }
+
+    private boolean cleaningHelperChosen(String bookingId) {
+        String c = cleaningHelperChoice(bookingId);
+        return "helper".equals(c) || "none".equals(c);
+    }
+
+    private void saveCleaningHelperChoice(String bookingId, String choice,
+                                          String name, String phone, String emerg, String address) {
+        prefs.edit()
+                .putString(KEY_CLEANING_HELPER_CHOICE   + bookingId, choice)
+                .putString(KEY_CLEANING_HELPER_NAME     + bookingId, name    == null ? "" : name)
+                .putString(KEY_CLEANING_HELPER_PHONE    + bookingId, phone   == null ? "" : phone)
+                .putString(KEY_CLEANING_HELPER_EMERG    + bookingId, emerg   == null ? "" : emerg)
+                .putString(KEY_CLEANING_HELPER_ADDRESS  + bookingId, address == null ? "" : address)
+                .apply();
+    }
+
+    private JSONArray savedCleaningHelpers() {
+        try {
+            String raw = prefs.getString(KEY_CLEANING_HELPERS_JSON, "[]");
+            return new JSONArray(TextUtils.isEmpty(raw) ? "[]" : raw);
+        } catch (Exception ignored) { return new JSONArray(); }
+    }
+
+    private void persistNewCleaningHelper(String name, String phone, String emerg, String address) {
+        if (TextUtils.isEmpty(name)) return;
+        JSONArray list = savedCleaningHelpers();
+        // avoid exact-name duplicates
+        for (int i = 0; i < list.length(); i++) {
+            if (name.equalsIgnoreCase(list.optJSONObject(i) == null ? ""
+                    : list.optJSONObject(i).optString("name", ""))) return;
+        }
+        try {
+            JSONObject h = new JSONObject();
+            h.put("name",    name);
+            h.put("phone",   phone   == null ? "" : phone);
+            h.put("emerg",   emerg   == null ? "" : emerg);
+            h.put("address", address == null ? "" : address);
+            list.put(h);
+            prefs.edit().putString(KEY_CLEANING_HELPERS_JSON, list.toString()).apply();
+        } catch (Exception ignored) {}
+    }
+
+    /** Card shown on the booking detail / accept screen. */
+    private View cleaningHelperCard(PartnerBooking booking, boolean allowChange) {
+        String choice = cleaningHelperChoice(booking.id);
+        boolean chosen = cleaningHelperChosen(booking.id);
+        String helperName = prefs.getString(KEY_CLEANING_HELPER_NAME + booking.id, "");
+
+        LinearLayout card = vertical();
+        card.setPadding(dp(14), dp(14), dp(14), dp(14));
+        card.setBackground(stroke(Color.WHITE, Color.rgb(255, 210, 220), dp(16)));
+        card.setElevation(dp(2));
+
+        LinearLayout header = horizontal();
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.addView(coloredIconBadge(R.drawable.ic_partner_info_user, ROSE_SOFT, ROSE, 40, 9),
+                new LinearLayout.LayoutParams(dp(40), dp(40)));
+        LinearLayout copy = vertical();
+        copy.addView(text("Helper for this job", 13, ROSE, true));
+        String sub = !chosen ? "Choose before starting the job"
+                : "none".equals(choice) ? "No helper — doing it alone"
+                : TextUtils.isEmpty(helperName) ? "Helper assigned" : helperName;
+        copy.addView(text(sub, 12, chosen ? ("none".equals(choice) ? MUTED : GREEN) : Color.rgb(200, 60, 80), false),
+                margin(-1, -2, 0, 3, 0, 0));
+        LinearLayout.LayoutParams copyParams = new LinearLayout.LayoutParams(0, -2, 1);
+        copyParams.setMargins(dp(10), 0, dp(8), 0);
+        header.addView(copy, copyParams);
+
+        if (allowChange) {
+            TextView btn = outlineButton(chosen ? "Change" : "Choose");
+            btn.setTextSize(12);
+            btn.setOnClickListener(v -> showCleaningHelperPicker(booking));
+            header.addView(btn, new LinearLayout.LayoutParams(dp(80), dp(38)));
+        } else {
+            TextView locked = text("Locked", 11, MUTED, false);
+            locked.setGravity(Gravity.CENTER);
+            header.addView(locked, new LinearLayout.LayoutParams(dp(60), dp(38)));
+        }
+        card.addView(header);
+
+        if (!chosen) {
+            TextView warn = text("\u26A0  You must choose a helper or select \"No helper\" before starting the job.",
+                    11, Color.rgb(180, 60, 0), false);
+            warn.setLineSpacing(dp(2), 1f);
+            warn.setPadding(dp(4), dp(8), dp(4), 0);
+            card.addView(warn);
+        }
+        return card;
+    }
+
+    private void showCleaningHelperPicker(PartnerBooking booking) {
+        JSONArray saved = savedCleaningHelpers();
+        String currentChoice = cleaningHelperChoice(booking.id);
+        String currentName   = prefs.getString(KEY_CLEANING_HELPER_NAME  + booking.id, "");
+
+        LinearLayout sheet = vertical();
+        sheet.setGravity(Gravity.CENTER_HORIZONTAL);
+        sheet.setPadding(dp(20), dp(20), dp(20), dp(16));
+        sheet.setBackground(round(Color.WHITE, dp(22)));
+
+        sheet.addView(coloredIconBadge(R.drawable.ic_partner_info_user, ROSE_SOFT, ROSE, 60, 14),
+                new LinearLayout.LayoutParams(dp(60), dp(60)));
+        TextView title = text("Helper for this Booking", 18, BLACK, true);
+        title.setGravity(Gravity.CENTER);
+        sheet.addView(title, margin(-1, -2, 0, 10, 0, 4));
+        TextView subtitle = text("Choose a helper or confirm you will work alone.", 12, MUTED, false);
+        subtitle.setGravity(Gravity.CENTER);
+        sheet.addView(subtitle, margin(-1, -2, 0, 0, 0, 16));
+
+        // ── Saved helpers list ──
+        final int[] selectedIndex = {-1};  // -1 = none selected yet
+        List<LinearLayout> helperRows = new ArrayList<>();
+
+        for (int i = 0; i < saved.length(); i++) {
+            JSONObject h = saved.optJSONObject(i);
+            if (h == null) continue;
+            String hName    = h.optString("name", "");
+            String hPhone   = h.optString("phone", "");
+            String hAddress = h.optString("address", "");
+            final int idx = i;
+            boolean preSelected = "helper".equals(currentChoice) && hName.equalsIgnoreCase(currentName);
+            if (preSelected) selectedIndex[0] = i;
+
+            LinearLayout row = horizontal();
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(12), dp(10), dp(12), dp(10));
+            row.setBackground(stroke(
+                    preSelected ? Color.rgb(255, 248, 250) : Color.WHITE,
+                    preSelected ? ROSE : Color.rgb(241, 229, 232), dp(12)));
+            LinearLayout rowCopy = vertical();
+            rowCopy.addView(text(hName, 14, BLACK, true));
+            if (!TextUtils.isEmpty(hPhone))
+                rowCopy.addView(text(hPhone, 11, MUTED, false), margin(-1, -2, 0, 2, 0, 0));
+            if (!TextUtils.isEmpty(hAddress))
+                rowCopy.addView(text(hAddress, 11, MUTED, false), margin(-1, -2, 0, 2, 0, 0));
+            row.addView(rowCopy, new LinearLayout.LayoutParams(0, -2, 1));
+            TextView radio = text(preSelected ? "\u25C9" : "\u25CB", 26,
+                    preSelected ? ROSE : Color.rgb(190, 184, 185), false);
+            radio.setGravity(Gravity.CENTER);
+            row.addView(radio, new LinearLayout.LayoutParams(dp(36), dp(36)));
+            row.setTag(idx);
+            row.setOnClickListener(v -> {
+                selectedIndex[0] = idx;
+                for (int j = 0; j < helperRows.size(); j++) {
+                    boolean active = j == selectedIndex[0];
+                    helperRows.get(j).setBackground(stroke(
+                            active ? Color.rgb(255, 248, 250) : Color.WHITE,
+                            active ? ROSE : Color.rgb(241, 229, 232), dp(12)));
+                    TextView r = (TextView) helperRows.get(j).getChildAt(1);
+                    r.setText(active ? "\u25C9" : "\u25CB");
+                    r.setTextColor(active ? ROSE : Color.rgb(190, 184, 185));
+                }
+            });
+            addPressAnimation(row);
+            helperRows.add(row);
+            sheet.addView(row, margin(-1, -2, 0, 0, 0, 8));
+        }
+
+        // ── Add new helper button ──
+        TextView addNew = outlineButton("+ Add New Helper");
+        addNew.setTextSize(13);
+        sheet.addView(addNew, margin(-1, 44, 0, 8, 0, 8));
+
+        View divider = new View(this);
+        divider.setBackgroundColor(Color.rgb(241, 226, 224));
+        sheet.addView(divider, margin(-1, 1, 0, 0, 0, 8));
+
+        // ── No helper option ──
+        boolean nonePreSelected = "none".equals(currentChoice);
+        LinearLayout noneRow = horizontal();
+        noneRow.setGravity(Gravity.CENTER_VERTICAL);
+        noneRow.setPadding(dp(12), dp(10), dp(12), dp(10));
+        noneRow.setBackground(stroke(
+                nonePreSelected ? Color.rgb(255, 248, 250) : Color.WHITE,
+                nonePreSelected ? ROSE : Color.rgb(241, 229, 232), dp(12)));
+        LinearLayout noneCopy = vertical();
+        noneCopy.addView(text("No helper", 14, BLACK, true));
+        noneCopy.addView(text("I will do this job alone", 11, MUTED, false), margin(-1, -2, 0, 2, 0, 0));
+        noneRow.addView(noneCopy, new LinearLayout.LayoutParams(0, -2, 1));
+        final int NONE_IDX = saved.length();
+        if (nonePreSelected) selectedIndex[0] = NONE_IDX;
+        TextView noneRadio = text(nonePreSelected ? "\u25C9" : "\u25CB", 26,
+                nonePreSelected ? ROSE : Color.rgb(190, 184, 185), false);
+        noneRadio.setGravity(Gravity.CENTER);
+        noneRow.addView(noneRadio, new LinearLayout.LayoutParams(dp(36), dp(36)));
+        noneRow.setOnClickListener(v -> {
+            selectedIndex[0] = NONE_IDX;
+            for (int j = 0; j < helperRows.size(); j++) {
+                helperRows.get(j).setBackground(stroke(Color.WHITE, Color.rgb(241, 229, 232), dp(12)));
+                ((TextView) helperRows.get(j).getChildAt(1)).setText("\u25CB");
+                ((TextView) helperRows.get(j).getChildAt(1)).setTextColor(Color.rgb(190, 184, 185));
+            }
+            noneRow.setBackground(stroke(Color.rgb(255, 248, 250), ROSE, dp(12)));
+            noneRadio.setText("\u25C9"); noneRadio.setTextColor(ROSE);
+        });
+        addPressAnimation(noneRow);
+        sheet.addView(noneRow, margin(-1, -2, 0, 0, 0, 14));
+
+        TextView confirm = roseButton("Confirm Choice");
+        sheet.addView(confirm, new LinearLayout.LayoutParams(-1, dp(50)));
+        TextView cancelBtn = text("Cancel", 12, MUTED, false);
+        cancelBtn.setGravity(Gravity.CENTER);
+        sheet.addView(cancelBtn, margin(-1, 40, 0, 6, 0, 0));
+
+        AlertDialog dialog = new AlertDialog.Builder(this).setView(sheet).create();
+
+        addNew.setOnClickListener(v -> {
+            dialog.dismiss();
+            showAddCleaningHelperForm(booking);
+        });
+
+        confirm.setOnClickListener(v -> {
+            if (selectedIndex[0] < 0) {
+                Toast.makeText(this, "Please select a helper or choose \"No helper\"", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            if (selectedIndex[0] == NONE_IDX) {
+                saveCleaningHelperChoice(booking.id, "none", "", "", "", "");
+                Toast.makeText(this, "Saved: you will work alone", Toast.LENGTH_SHORT).show();
+            } else {
+                JSONObject h = saved.optJSONObject(selectedIndex[0]);
+                if (h == null) return;
+                saveCleaningHelperChoice(booking.id, "helper",
+                        h.optString("name", ""),
+                        h.optString("phone", ""),
+                        h.optString("emerg", ""),
+                        h.optString("address", ""));
+                Toast.makeText(this, h.optString("name", "Helper") + " assigned", Toast.LENGTH_SHORT).show();
+            }
+            dialog.dismiss();
+            showOrderDetail(booking);
+        });
+
+        cancelBtn.setOnClickListener(v -> dialog.dismiss());
+        dialog.setOnShowListener(ignored -> {
+            if (dialog.getWindow() != null) {
+                dialog.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+                dialog.getWindow().setDimAmount(0.48f);
+            }
+        });
+        showDialogSafely(dialog);
+    }
+
+    private void showAddCleaningHelperForm(PartnerBooking booking) {
+        LinearLayout sheet = vertical();
+        sheet.setGravity(Gravity.CENTER_HORIZONTAL);
+        sheet.setPadding(dp(20), dp(20), dp(20), dp(16));
+        sheet.setBackground(round(Color.WHITE, dp(22)));
+
+        sheet.addView(coloredIconBadge(R.drawable.ic_partner_info_user, ROSE_SOFT, ROSE, 56, 13),
+                new LinearLayout.LayoutParams(dp(56), dp(56)));
+        TextView title = text("Add Helper", 18, BLACK, true);
+        title.setGravity(Gravity.CENTER);
+        sheet.addView(title, margin(-1, -2, 0, 10, 0, 4));
+        TextView subtitle = text("Helper details are saved on this device only.", 11, MUTED, false);
+        subtitle.setGravity(Gravity.CENTER);
+        sheet.addView(subtitle, margin(-1, -2, 0, 0, 0, 16));
+
+        EditText nameInput    = registrationInput("Full name (required)", InputType.TYPE_CLASS_TEXT);
+        nameInput.setFilters(new InputFilter[]{new InputFilter.LengthFilter(80)});
+        EditText phoneInput   = registrationInput("Phone number (optional)", InputType.TYPE_CLASS_PHONE);
+        phoneInput.setFilters(new InputFilter[]{new InputFilter.LengthFilter(10)});
+        EditText emergInput   = registrationInput("Emergency contact number (optional)", InputType.TYPE_CLASS_PHONE);
+        emergInput.setFilters(new InputFilter[]{new InputFilter.LengthFilter(10)});
+        EditText addressInput = registrationInput("Home address (required)", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        addressInput.setFilters(new InputFilter[]{new InputFilter.LengthFilter(300)});
+        addressInput.setSingleLine(false);
+        addressInput.setMinLines(2);
+
+        sheet.addView(laundryFieldRow(R.drawable.ic_partner_info_user,    "Full Name",               nameInput,    false), margin(-1, -2, 0, 0, 0, 10));
+        sheet.addView(laundryFieldRow(R.drawable.ic_partner_info_phone,   "Phone (optional)",        phoneInput,   false), margin(-1, -2, 0, 0, 0, 10));
+        sheet.addView(laundryFieldRow(R.drawable.ic_partner_info_phone,   "Emergency no. (optional)", emergInput,  false), margin(-1, -2, 0, 0, 0, 10));
+        sheet.addView(laundryFieldRow(R.drawable.ic_partner_service_location, "Home Address",         addressInput, false), margin(-1, -2, 0, 0, 0, 16));
+
+        TextView note = text("\uD83D\uDEE1  Photo and ID documents can be added later from the helper's profile.",
+                11, MUTED, false);
+        note.setLineSpacing(dp(2), 1f);
+        sheet.addView(note, margin(-1, -2, 0, 0, 0, 16));
+
+        TextView save = roseButton("Save & Assign");
+        sheet.addView(save, new LinearLayout.LayoutParams(-1, dp(50)));
+        TextView cancelBtn = text("Cancel", 12, MUTED, false);
+        cancelBtn.setGravity(Gravity.CENTER);
+        sheet.addView(cancelBtn, margin(-1, 40, 0, 6, 0, 0));
+
+        AlertDialog dialog = new AlertDialog.Builder(this).setView(sheet).create();
+
+        save.setOnClickListener(v -> {
+            String name    = value(nameInput).trim();
+            String phone   = value(phoneInput).replaceAll("\\D", "");
+            String emerg   = value(emergInput).replaceAll("\\D", "");
+            String address = value(addressInput).trim();
+            if (!isValidPartnerName(name)) {
+                nameInput.setError("Enter the helper's full name");
+                return;
+            }
+            if (TextUtils.isEmpty(address)) {
+                addressInput.setError("Helper ka ghar ka address daalna zaroori hai");
+                return;
+            }
+            persistNewCleaningHelper(name, phone, emerg, address);
+            saveCleaningHelperChoice(booking.id, "helper", name, phone, emerg, address);
+            Toast.makeText(this, name + " saved and assigned", Toast.LENGTH_SHORT).show();
+            dialog.dismiss();
+            showOrderDetail(booking);
+        });
+        cancelBtn.setOnClickListener(v -> {
+            dialog.dismiss();
+            showCleaningHelperPicker(booking);
+        });
+        dialog.setOnShowListener(ignored -> {
+            if (dialog.getWindow() != null) {
+                dialog.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+                dialog.getWindow().setDimAmount(0.48f);
+            }
+        });
+        showDialogSafely(dialog);
+    }
+
+    // ── End Cleaning Helper ──────────────────────────────────────────────────
+
     private static final class PartnerBooking {
         private final String id;
         private final String service;
         private String serviceId;
+        // Scheduling (set after construction from the backend payload; default = instant)
+        private String bookingType = "instant";
+        private String scheduledDate = "";
+        private String scheduledSlot = "";
+        private String scheduledSlotLabel = "";
         private final String issue;
         private final String customer;
         private final String address;

@@ -6,15 +6,14 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.text.TextUtils;
+import android.util.Log;
 
-import androidx.security.crypto.EncryptedSharedPreferences;
-import androidx.security.crypto.MasterKeys;
 import org.json.JSONObject;
 
 /** Executes notification actions against the backend source of truth. */
 public class PartnerBookingActionReceiver extends BroadcastReceiver {
-    private static final String PREFS = "apna_servo_partner_v3";
     private static final String ACTION_PREFS = "partner_booking_action_guard";
+    private static final String TAG = "PartnerBookingAction";
     static final String ACTION_ACCEPT_BOOKING = "com.apnaservo.partner.ACCEPT_BOOKING";
     static final String ACTION_REJECT_BOOKING = "com.apnaservo.partner.REJECT_BOOKING";
     static final String EXTRA_BOOKING_ID = "booking_id";
@@ -86,13 +85,10 @@ public class PartnerBookingActionReceiver extends BroadcastReceiver {
 
     private static boolean isLoggedIn(Context context) {
         try {
-            String alias = MasterKeys.getOrCreate(MasterKeys.AES256_GCM_SPEC);
-            SharedPreferences prefs = EncryptedSharedPreferences.create(
-                    PREFS, alias, context, EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-                    EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM);
-            return prefs.getBoolean("logged_in", false);
-        } catch (Exception ignored) {
-            return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("logged_in", false);
+            return PartnerSecurePreferences.open(context).getBoolean("logged_in", false);
+        } catch (RuntimeException error) {
+            Log.e(TAG, "Cannot read secure partner login state; ignoring notification action", error);
+            return false;
         }
     }
 }
