@@ -7338,7 +7338,8 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
 
         LinearLayout list = vertical();
         content.addView(list);
-        Runnable render = () -> renderLaundryPartnersList(list, value(search));
+        JSONArray members = laundryStaffMembers();
+        Runnable render = () -> renderLaundryPartnersList(list, members, value(search));
         search.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) { render.run(); }
@@ -7386,10 +7387,9 @@ public class MainActivity extends Activity implements PaymentResultWithDataListe
         return card;
     }
 
-    private void renderLaundryPartnersList(LinearLayout list, String query) {
+    private void renderLaundryPartnersList(LinearLayout list, JSONArray staff, String query) {
         list.removeAllViews();
         String needle = query == null ? "" : query.trim().toLowerCase(Locale.US);
-        JSONArray staff = laundryStaffMembers();
         int shown = 0;
         for (int index = 0; index < staff.length(); index++) {
             JSONObject member = staff.optJSONObject(index);
