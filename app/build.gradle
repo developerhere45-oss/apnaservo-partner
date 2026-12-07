@@ -31,8 +31,8 @@ android {
         // Google Play Automatic Protection requires API level 24 or newer.
         minSdk = 24
         targetSdk = 36
-        versionCode = (project.findProperty("VERSION_CODE") ?: "25").toString().toInteger()
-        versionName = (project.findProperty("VERSION_NAME") ?: "1.0.22").toString()
+        versionCode = (project.findProperty("VERSION_CODE") ?: "26").toString().toInteger()
+        versionName = (project.findProperty("VERSION_NAME") ?: "1.0.23").toString()
         buildConfigField "String", "APNA_SERVO_API_BASE_URL", "\"${configuredApiBaseUrl}\""
         buildConfigField "String", "APNA_SERVO_SOCKET_URL", "\"${configuredSocketUrl}\""
         buildConfigField "String", "APNA_SERVO_API_BACKUP_URL", "\"${configuredApiBackupUrl}\""
